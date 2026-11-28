@@ -41,8 +41,8 @@ bool same_user(HANDLE process) {
                                                reinterpret_cast<const TOKEN_USER*>(b.data())->User.Sid);
 }
 bool valid_controller(DWORD pid) {
-    Handle process{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)};
-    if (!process.value || !same_user(process.value)) return false;
+    Handle process{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid)};
+    if (!process.value || WaitForSingleObject(process.value, 0) != WAIT_TIMEOUT || !same_user(process.value)) return false;
     DWORD session{}, current_session{};
     if (!ProcessIdToSessionId(pid, &session) || !ProcessIdToSessionId(GetCurrentProcessId(), &current_session) ||
         session != current_session) return false;
@@ -57,12 +57,14 @@ bool valid_controller(DWORD pid) {
 bool current(Channel& channel) {
     const auto now = GetTickCount64();
     if (InterlockedCompareExchange(&channel.valid, 0, 0) == 0 || now >= channel.deadline ||
-        channel.deadline - now > 1000 || GetForegroundWindow() != channel.foreground) return false;
+        channel.deadline - now > 1000 || encode_window(GetForegroundWindow()) != channel.foreground) return false;
+    Handle controller{OpenProcess(SYNCHRONIZE, FALSE, channel.controller_pid)};
+    if (!controller.value || WaitForSingleObject(controller.value, 0) != WAIT_TIMEOUT) return false;
     DWORD pid{};
-    const auto thread = GetWindowThreadProcessId(channel.focus, &pid);
+    const auto thread = GetWindowThreadProcessId(decode_window(channel.focus), &pid);
     GUITHREADINFO info{sizeof(GUITHREADINFO)};
     return pid == channel.target_pid && pid == GetCurrentProcessId() && thread == channel.target_thread &&
-        thread == GetCurrentThreadId() && GetGUIThreadInfo(thread, &info) && info.hwndFocus == channel.focus;
+        thread == GetCurrentThreadId() && GetGUIThreadInfo(thread, &info) && encode_window(info.hwndFocus) == channel.focus;
 }
 Response observe(HWND window) {
     Response r{};
@@ -104,16 +106,17 @@ Response observe(HWND window) {
 }
 Response execute(Channel& channel) {
     if (!current(channel)) { Response r{}; r.status = Status::stale; return r; }
-    auto r = observe(channel.focus);
+    const auto window = decode_window(channel.focus);
+    auto r = observe(window);
     if (r.status != Status::ok || channel.command == Command::query) return r;
     if (!current(channel)) { r.status = Status::stale; return r; }
-    Context context(channel.focus);
+    Context context(window);
     if (!context.value) { r.status = Status::unavailable; return r; }
     if (channel.command == Command::cancel) {
         if (r.composition == 0) return r;
         if (!current(channel)) { r.status = Status::stale; return r; }
         ImmNotifyIME(context.value, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
-        r = observe(channel.focus);
+        r = observe(window);
         if (r.status == Status::ok && r.composition != 0) r.status = Status::unverified;
         return r;
     }
@@ -126,12 +129,16 @@ Response execute(Channel& channel) {
     ImmSetOpenStatus(context.value, chinese ? TRUE : FALSE);
     if (chinese && current(channel)) ImmSetConversionStatus(context.value, r.conversion | IME_CMODE_NATIVE, r.sentence);
     // The caller must verify on a subsequent message; immediate echo is not synchronization.
-    r = observe(channel.focus);
+    r = observe(window);
     if (r.status == Status::ok) r.status = Status::unverified;
     return r;
 }
 }
 
+#if defined(_MSC_VER) && defined(_M_IX86)
+// WINAPI uses stdcall decoration on x86; both hosts request the same stable name.
+#pragma comment(linker, "/EXPORT:YigImeHook=_YigImeHook@12")
+#endif
 extern "C" __declspec(dllexport) LRESULT CALLBACK YigImeHook(int code, WPARAM wparam, LPARAM lparam) {
     static thread_local bool executing{};
     if (code >= 0 && !executing) {
@@ -141,8 +148,8 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK YigImeHook(int code, WPARAM wp
                 reinterpret_cast<HANDLE>(call->lParam), FILE_MAP_ALL_ACCESS, 0, 0, sizeof(yig::win32::bridge::Channel)));
             if (channel) {
                 using namespace yig::win32::bridge;
-                if (channel->magic == signature && channel->version == 1 && channel->cookie == call->wParam &&
-                    channel->focus == call->hwnd && channel->target_pid == GetCurrentProcessId() &&
+                if (channel->magic == signature && channel->version == protocol_version && channel->cookie == call->wParam &&
+                    channel->focus == encode_window(call->hwnd) && channel->target_pid == GetCurrentProcessId() &&
                     channel->target_thread == GetCurrentThreadId() &&
                     InterlockedCompareExchange(&channel->state, working, pending) == pending) {
                     executing = true;

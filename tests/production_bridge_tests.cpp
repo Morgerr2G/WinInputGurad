@@ -1,6 +1,9 @@
+#include "bridge_fixture.h"
+#ifndef YIG_FIXTURE_ONLY
 #include "platform/win32/bridge_client.h"
 #include "platform/win32/process_lifecycle.h"
 #include "runtime/ime_worker.h"
+#endif
 #include <imm.h>
 #include <msctf.h>
 #include <wrl/client.h>
@@ -11,6 +14,7 @@
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -22,12 +26,13 @@
 // --interactive alone types fixed test keys and inspects only its own EDIT.
 namespace {
 using namespace std::chrono;
+#ifndef YIG_FIXTURE_ONLY
 using namespace yig;
 using namespace yig::win32;
+#endif
+using namespace yig::test;
 using Microsoft::WRL::ComPtr;
-constexpr DWORD fixture_magic = 0x59494754;
 constexpr UINT focus_edit = WM_APP + 71;
-constexpr UINT sample_edit = WM_APP + 72;
 constexpr UINT block_dispatch = WM_APP + 73;
 constexpr UINT worker_notification = WM_APP + 74;
 constexpr UINT clear_fixture_edit = WM_APP + 75;
@@ -43,18 +48,6 @@ struct Handle {
     Handle(const Handle&) = delete;
     Handle& operator=(const Handle&) = delete;
     ~Handle() { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); }
-};
-struct Snapshot {
-    BOOL pinyin{}, open{}, conversion_ok{};
-    DWORD conversion{}, sentence{};
-    LONG composition_bytes{-1};
-};
-struct FixtureChannel {
-    DWORD magic{fixture_magic}, controller_pid{}, pid{}, thread{};
-    HWND window{}, edits[2]{};
-    wchar_t class_name[96]{};
-    Snapshot sample{};
-    volatile LONG sample_sequence{};
 };
 struct FixtureMap {
     FixtureChannel* value{};
@@ -92,37 +85,38 @@ LRESULT CALLBACK fixture_proc(HWND window, UINT message, WPARAM wparam, LPARAM l
     auto& runtime = *fixture_runtime;
     auto& channel = *runtime.channel;
     if (message == WM_CREATE) {
-        channel.window = window;
+        channel.window = fixture_encode(window);
         channel.pid = GetCurrentProcessId();
         channel.thread = GetCurrentThreadId();
         for (unsigned index = 0; index < 2; ++index) {
-            channel.edits[index] = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+            const auto edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                 WS_CHILD | WS_VISIBLE | ES_MULTILINE, 16, 48 + static_cast<int>(index) * 100, 480, 80,
                 window, nullptr, GetModuleHandleW(nullptr), nullptr);
-            ImmAssociateContextEx(channel.edits[index], nullptr, IACE_DEFAULT);
+            channel.edits[index] = fixture_encode(edit);
+            ImmAssociateContextEx(edit, nullptr, IACE_DEFAULT);
         }
         CreateWindowW(L"STATIC", L"YinputGuard 独立验证窗口：不输入文字，测试后自动关闭。",
                       WS_CHILD | WS_VISIBLE, 16, 14, 480, 24, window, nullptr, GetModuleHandleW(nullptr), nullptr);
         return 0;
     }
-    if (message == WM_SETFOCUS) { SetFocus(channel.edits[runtime.active_edit]); return 0; }
+    if (message == WM_SETFOCUS) { SetFocus(fixture_decode(channel.edits[runtime.active_edit])); return 0; }
     if (message == focus_edit && wparam < 2) {
         runtime.active_edit = static_cast<unsigned>(wparam);
-        SetFocus(channel.edits[runtime.active_edit]);
-        return GetFocus() == channel.edits[runtime.active_edit];
+        SetFocus(fixture_decode(channel.edits[runtime.active_edit]));
+        return GetFocus() == fixture_decode(channel.edits[runtime.active_edit]);
     }
     if (message == sample_edit && wparam < 2) {
-        channel.sample = independent_snapshot(channel.edits[wparam]);
+        channel.sample = independent_snapshot(fixture_decode(channel.edits[wparam]));
         InterlockedIncrement(&channel.sample_sequence);
         return 1;
     }
-    if (message == clear_fixture_edit) return SetWindowTextW(channel.edits[0], L"");
-    if (message == fixture_text_length) return GetWindowTextLengthW(channel.edits[0]);
+    if (message == clear_fixture_edit) return SetWindowTextW(fixture_decode(channel.edits[0]), L"");
+    if (message == fixture_text_length) return GetWindowTextLengthW(fixture_decode(channel.edits[0]));
     if (message == validate_fixture_a) {
         // Reached only by --interactive. This is our disposable test field;
         // its contents are compared locally and never copied into any log.
         wchar_t text[16]{};
-        GetWindowTextW(channel.edits[0], text, static_cast<int>(std::size(text)));
+        GetWindowTextW(fixture_decode(channel.edits[0]), text, static_cast<int>(std::size(text)));
         return std::wstring_view(text) == L"a";
     }
     if (message == block_dispatch) {
@@ -139,7 +133,7 @@ LRESULT CALLBACK fixture_proc(HWND window, UINT message, WPARAM wparam, LPARAM l
     return DefWindowProcW(window, message, wparam, lparam);
 }
 
-int run_fixture(HANDLE section, HANDLE ready, HANDLE blocked, HANDLE waiting, HANDLE release) {
+int run_fixture(HANDLE section, HANDLE ready, HANDLE blocked, HANDLE waiting, HANDLE release, bool hidden) {
     Handle section_owner(section), ready_owner(ready), blocked_owner(blocked), waiting_owner(waiting), release_owner(release);
     FixtureMap mapping{static_cast<FixtureChannel*>(MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(FixtureChannel)))};
     if (!mapping.value || mapping.value->magic != fixture_magic || !mapping.value->controller_pid) return 3;
@@ -162,10 +156,12 @@ int run_fixture(HANDLE section, HANDLE ready, HANDLE blocked, HANDLE waiting, HA
         CoUninitialize();
         return 3;
     }
-    ShowWindow(window, SW_SHOW);
-    SetForegroundWindow(window);
-    SetFocus(mapping.value->edits[0]);
-    SetTimer(window, 1, 30000, nullptr);
+    if (!hidden) {
+        ShowWindow(window, SW_SHOW);
+        SetForegroundWindow(window);
+        SetFocus(fixture_decode(mapping.value->edits[0]));
+    }
+    SetTimer(window, 1, 120000, nullptr);
     SetEvent(ready);
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
@@ -178,6 +174,7 @@ int run_fixture(HANDLE section, HANDLE ready, HANDLE blocked, HANDLE waiting, HA
     return 0;
 }
 
+#ifndef YIG_FIXTURE_ONLY
 std::filesystem::path executable_path() {
     std::array<wchar_t, 32768> path{};
     const auto count = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
@@ -190,16 +187,16 @@ public:
     ~Session() {
         if (release_.value) SetEvent(release_.value);
         if (process_.value) {
-            if (validated_) PostMessageW(mapping_.value->window, WM_CLOSE, 0, 0);
+            if (validated_) PostMessageW(fixture_decode(mapping_.value->window), WM_CLOSE, 0, 0);
             if (WaitForSingleObject(process_.value, 2000) != WAIT_OBJECT_0) {
                 TerminateProcess(process_.value, 3); // Only this CreateProcess child.
                 WaitForSingleObject(process_.value, 1000);
             }
         }
     }
-    bool start() {
+    bool start(bool x86) {
         const auto executable = executable_path();
-        const auto fixture = executable.parent_path() / L"YinputGuard.Fixture.exe";
+        const auto fixture = executable.parent_path() / (x86 ? L"YinputGuard.Fixture32.exe" : L"YinputGuard.Fixture.exe");
         SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
         section_.value = CreateFileMappingW(INVALID_HANDLE_VALUE, &attributes, PAGE_READWRITE, 0, sizeof(FixtureChannel), nullptr);
         ready_.value = CreateEventW(&attributes, TRUE, FALSE, nullptr);
@@ -243,36 +240,40 @@ public:
         if (WaitForSingleObject(ready_.value, 5000) != WAIT_OBJECT_0) return false;
         auto& channel = *mapping_.value;
         DWORD window_pid{}, first_pid{}, second_pid{};
-        const auto window_thread = GetWindowThreadProcessId(channel.window, &window_pid);
-        const auto first_thread = GetWindowThreadProcessId(channel.edits[0], &first_pid);
-        const auto second_thread = GetWindowThreadProcessId(channel.edits[1], &second_pid);
+        const auto window_thread = GetWindowThreadProcessId(fixture_decode(channel.window), &window_pid);
+        const auto first_thread = GetWindowThreadProcessId(fixture_decode(channel.edits[0]), &first_pid);
+        const auto second_thread = GetWindowThreadProcessId(fixture_decode(channel.edits[1]), &second_pid);
         wchar_t actual_class[96]{};
-        GetClassNameW(channel.window, actual_class, static_cast<int>(std::size(actual_class)));
+        GetClassNameW(fixture_decode(channel.window), actual_class, static_cast<int>(std::size(actual_class)));
+        USHORT process_machine{}, native_machine{};
+        const bool architecture = IsWow64Process2(process_.value, &process_machine, &native_machine) &&
+            process_machine == (x86 ? IMAGE_FILE_MACHINE_I386 : IMAGE_FILE_MACHINE_UNKNOWN) &&
+            native_machine == IMAGE_FILE_MACHINE_AMD64;
         validated_ = window_pid == pid_ && first_pid == pid_ && second_pid == pid_ &&
             channel.pid == pid_ && channel.thread == window_thread && window_thread == first_thread &&
             window_thread == second_thread && class_name == actual_class &&
-            GetAncestor(channel.edits[0], GA_ROOT) == channel.window &&
-            GetAncestor(channel.edits[1], GA_ROOT) == channel.window;
+            GetAncestor(fixture_decode(channel.edits[0]), GA_ROOT) == fixture_decode(channel.window) &&
+            GetAncestor(fixture_decode(channel.edits[1]), GA_ROOT) == fixture_decode(channel.window) && architecture;
         return validated_;
     }
     bool focused(unsigned index = 0) const {
         if (!validated_) return false;
         const auto current = foreground_context();
-        return current && current->process == pid_ && current->foreground == mapping_.value->window &&
-            current->focus == mapping_.value->edits[index] && current->thread == mapping_.value->thread;
+        return current && current->process == pid_ && current->foreground == fixture_decode(mapping_.value->window) &&
+            current->focus == fixture_decode(mapping_.value->edits[index]) && current->thread == mapping_.value->thread;
     }
     std::optional<InputContext> context(unsigned index = 0) const {
         if (!focused(index)) return std::nullopt;
-        return context_for(mapping_.value->edits[index]);
+        return context_for(fixture_decode(mapping_.value->edits[index]));
     }
     bool focus(unsigned index) const {
-        if (!validated_ || index > 1 || GetForegroundWindow() != mapping_.value->window) return false;
-        const auto result = send_bounded(mapping_.value->window, focus_edit, index, 0, steady_clock::now() + milliseconds(200));
+        if (!validated_ || index > 1 || GetForegroundWindow() != fixture_decode(mapping_.value->window)) return false;
+        const auto result = send_bounded(fixture_decode(mapping_.value->window), focus_edit, index, 0, steady_clock::now() + milliseconds(200));
         return result.status == Access::ok && result.value == 1 && focused(index);
     }
     std::optional<Snapshot> sample(unsigned index = 0) const {
         if (!validated_ || index > 1) return std::nullopt;
-        const auto result = send_bounded(mapping_.value->window, sample_edit, index, 0, steady_clock::now() + milliseconds(200));
+        const auto result = send_bounded(fixture_decode(mapping_.value->window), sample_edit, index, 0, steady_clock::now() + milliseconds(200));
         if (result.status != Access::ok || result.value != 1) return std::nullopt;
         InterlockedCompareExchange(&mapping_.value->sample_sequence, 0, 0);
         return mapping_.value->sample;
@@ -282,7 +283,7 @@ public:
         ResetEvent(blocked_.value);
         ResetEvent(waiting_.value);
         ResetEvent(release_.value);
-        return PostMessageW(mapping_.value->window, block_dispatch, 0, 0) &&
+        return PostMessageW(fixture_decode(mapping_.value->window), block_dispatch, 0, 0) &&
             WaitForSingleObject(blocked_.value, 1000) == WAIT_OBJECT_0;
     }
     bool wait_for_request() const { return WaitForSingleObject(waiting_.value, 180) == WAIT_OBJECT_0; }
@@ -291,7 +292,7 @@ public:
     bool own_edit_command(UINT message, DWORD_PTR expected) const {
         if (!focused() || (message != clear_fixture_edit && message != validate_fixture_a &&
                             message != fixture_text_length)) return false;
-        const auto result = send_bounded(mapping_.value->window, message, 0, 0, steady_clock::now() + milliseconds(200));
+        const auto result = send_bounded(fixture_decode(mapping_.value->window), message, 0, 0, steady_clock::now() + milliseconds(200));
         return result.status == Access::ok && result.value == expected;
     }
 private:
@@ -328,9 +329,9 @@ public:
         channel_->controller_pid = GetCurrentProcessId();
         channel_->target_pid = expected_pid;
         channel_->target_thread = context.thread;
-        channel_->foreground = context.foreground;
-        channel_->focus = context.focus;
-        channel_->cookie = static_cast<std::uintptr_t>(GetTickCount64()) ^ GetCurrentProcessId();
+        channel_->foreground = bridge::encode_window(context.foreground);
+        channel_->focus = bridge::encode_window(context.focus);
+        channel_->cookie = static_cast<std::uint32_t>(GetTickCount64()) ^ GetCurrentProcessId();
         if (!DuplicateHandle(GetCurrentProcess(), section_.value, process_.value, &remote_, 0, FALSE, DUPLICATE_SAME_ACCESS)) return false;
         const auto library = executable_path().parent_path() / L"YinputGuard.ImeBridge.dll";
         module_ = LoadLibraryExW(library.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -558,20 +559,25 @@ std::optional<WorkResult> wait_result(ImeWorker& worker, HWND notification, mill
     return std::nullopt;
 }
 
-int run_tests(bool interactive) {
+int run_tests(bool interactive, bool x86, bool wait_for_focus) {
     if (executable_path().filename() != L"YinputGuard.exe") {
         std::cerr << "Controller must be named YinputGuard.exe beside the production DLL\n";
         return 2;
     }
     Session fixture;
-    require(fixture.start(), "starts an isolated child and verifies its PID, class, thread, and EDIT ownership");
+    require(fixture.start(x86), "starts an isolated child and verifies its PID, architecture, class, thread, and EDIT ownership");
     if (failures) return 2;
-    const auto focus_deadline = steady_clock::now() + seconds(2);
+    const auto focus_wait = wait_for_focus ? seconds(60) : seconds(2);
+    if (wait_for_focus && !fixture.focused()) {
+        std::cout << "FOCUS_WAIT fixture_pid=" << fixture.pid() << " architecture=" << (x86 ? "x86" : "x64")
+                  << " timeout_ms=60000; activate only the owned production bridge fixture\n" << std::flush;
+    }
+    const auto focus_deadline = steady_clock::now() + focus_wait;
     while (!fixture.focused() && steady_clock::now() < focus_deadline) Sleep(10);
     if (!fixture.focused()) { std::cout << "INCONCLUSIVE fixture did not obtain foreground focus; no mode writes sent\n"; return 77; }
     const auto context = fixture.context();
     if (!context) return 77;
-    {
+    if (!x86) {
         RawBridge raw;
         require(raw.connect(*context, fixture.pid()), "loads the production hook only into the verified fixture thread");
         if (failures) return 2;
@@ -583,11 +589,12 @@ int run_tests(bool interactive) {
         result = raw.query(true);
         require(result.transport == Access::ok && result.state == bridge::pending,
                 "production DLL refuses a channel cookie mismatch");
-        raw.channel().version = 2;
+        const auto supported_version = raw.channel().version;
+        raw.channel().version = supported_version + 1;
         result = raw.query();
         require(result.transport == Access::ok && result.state == bridge::pending,
                 "production DLL refuses an unknown protocol version");
-        raw.channel().version = 1;
+        raw.channel().version = supported_version;
         result = raw.query(false, true);
         require(result.transport == Access::ok && result.state == bridge::complete && result.response.status == bridge::Status::stale,
                 "production DLL refuses an expired request before observing or writing IME state");
@@ -722,26 +729,40 @@ int run_tests(bool interactive) {
         << (interactive ? "explicit fixed-key interactive test" : "no keyboard/mouse input sent") << '\n';
     return failures ? 1 : 0;
 }
+#endif
 }
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc == 7 && std::wstring_view(argv[1]) == L"--fixture") {
+    if (argc == 7 && (std::wstring_view(argv[1]) == L"--fixture" ||
+                      std::wstring_view(argv[1]) == L"--fixture-hidden")) {
         try {
             std::array<HANDLE, 5> handles{};
             for (std::size_t index = 0; index < handles.size(); ++index) {
                 std::size_t used{};
                 const auto value = std::stoull(argv[index + 2], &used);
-                if (used != std::wstring_view(argv[index + 2]).size() || !value) return 2;
+                if (used != std::wstring_view(argv[index + 2]).size() || !value ||
+                    value > (std::numeric_limits<std::uintptr_t>::max)()) return 2;
                 handles[index] = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(value));
             }
-            return run_fixture(handles[0], handles[1], handles[2], handles[3], handles[4]);
+            return run_fixture(handles[0], handles[1], handles[2], handles[3], handles[4],
+                               std::wstring_view(argv[1]) == L"--fixture-hidden");
         } catch (...) { return 2; }
     }
-    const bool interactive = argc == 2 && std::wstring_view(argv[1]) == L"--interactive";
-    if (argc != 1 && !interactive) {
-        std::cerr << "Run without arguments for no-input tests, or explicitly opt in with --interactive.\n"
-                     "No external PID/HWND is accepted.\n";
-        return 2;
+#ifdef YIG_FIXTURE_ONLY
+    return 2;
+#else
+    bool interactive{}, x86{}, wait_for_focus{};
+    for (int index = 1; index < argc; ++index) {
+        const std::wstring_view argument(argv[index]);
+        if (argument == L"--interactive" && !interactive) interactive = true;
+        else if (argument == L"--x86" && !x86) x86 = true;
+        else if (argument == L"--wait-for-focus" && !wait_for_focus) wait_for_focus = true;
+        else {
+            std::cerr << "Use --x86 for a 32-bit fixture; explicitly opt in to fixed keys with --interactive.\n"
+                         "Use --wait-for-focus to allow 60 seconds for activation of the owned fixture.\n"
+                         "No external PID/HWND is accepted.\n";
+            return 2;
+        }
     }
     if (interactive) {
         std::cout << "INTERACTIVE: sends fixed nihao/a to the owned fixture; leave the desktop idle briefly.\n"
@@ -757,7 +778,8 @@ int wmain(int argc, wchar_t** argv) {
         std::cout << "INCONCLUSIVE another production instance owns control; no fixture was started\n";
         return 77;
     }
-    const int result = run_tests(interactive);
+    const int result = run_tests(interactive, x86, wait_for_focus);
     std::cout << diagnostic_trace.str();
     return result;
+#endif
 }

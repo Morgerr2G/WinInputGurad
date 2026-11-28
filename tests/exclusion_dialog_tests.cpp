@@ -288,7 +288,8 @@ int wmain(int argc, wchar_t** argv) {
         ui::show_exclusions(nullptr, executable_path, storage::ExclusionKind::executable);
         require(preview_saved, "captures only the owned executable-path dialog and closes it automatically");
         reset(Scenario::preview_settings);
-        ui::show_settings(nullptr, storage::Settings{}, false, current_path, executable_path);
+        win32::StartupRegistration startup{win32::StartupState::disabled, {}, {}};
+        ui::show_settings(nullptr, storage::Settings{}, false, startup, current_path, executable_path);
         require(preview_saved, "captures only the owned main settings dialog and closes it automatically");
         UnhookWindowsHookEx(local_hook);
         std::cout << "PREVIEW " << root.string() << '\n';
@@ -354,13 +355,14 @@ int wmain(int argc, wchar_t** argv) {
     SetFileAttributesW(current_path.c_str(), attributes);
 
     reset(Scenario::disabled_entry);
-    auto settings = ui::show_settings(nullptr, storage::Settings{}, false);
+    win32::StartupRegistration startup{win32::StartupState::disabled, {}, {}};
+    auto settings = ui::show_settings(nullptr, storage::Settings{}, false, startup);
     require(saw_settings && manage_disabled && !settings, "existing settings callers keep working with a disabled list entry when no path is supplied");
     require(manage_executables_disabled, "settings without list paths exposes a separate disabled executable-path list entry");
 
     reset(Scenario::nested_save);
     require(write_fixture(current_path, empty_json), "writes a baseline for nested settings management");
-    settings = ui::show_settings(nullptr, storage::Settings{}, false, current_path);
+    settings = ui::show_settings(nullptr, storage::Settings{}, false, startup, current_path);
     const auto nested = storage::load_exclusions(current_path);
     require(saw_settings && manage_enabled && saw_exclusions && !settings &&
             nested.status == storage::LoadStatus::loaded && nested.list.entries == std::vector<std::wstring>{L"Saved.exe"},
@@ -397,14 +399,14 @@ int wmain(int argc, wchar_t** argv) {
             "executable-path manager rejects process-list JSON instead of editing it as an empty list");
 
     reset(Scenario::path_only_entry);
-    settings = ui::show_settings(nullptr, storage::Settings{}, false, {}, executable_path);
+    settings = ui::show_settings(nullptr, storage::Settings{}, false, startup, {}, executable_path);
     require(saw_settings && manage_disabled && manage_executables_enabled && !settings,
             "executable-only settings callers independently enable only their available list");
 
     reset(Scenario::nested_path_save);
     require(write_fixture(executable_path, empty_executables_json), "restores a baseline for nested executable-path management");
     const auto before_nested = read_fixture(current_path);
-    settings = ui::show_settings(nullptr, storage::Settings{}, false, current_path, executable_path);
+    settings = ui::show_settings(nullptr, storage::Settings{}, false, startup, current_path, executable_path);
     const auto nested_paths = storage::load_exclusions(executable_path, storage::ExclusionKind::executable);
     require(saw_settings && manage_enabled && manage_executables_enabled && saw_exclusions && !settings &&
             nested_paths.status == storage::LoadStatus::loaded &&

@@ -362,18 +362,18 @@ private:
         if (editing_ || restarting_) return;
         if (!lease_.owns_control() || handoff_uncertain_) { notify(L"控制权尚未恢复，请等待目标应用恢复后退出并重新启动。"); return; }
         std::wstring error;
-        const auto actual_startup = win32::startup_enabled(error);
-        if (!actual_startup) { notify(error); return; }
+        auto startup = win32::read_startup_registration();
         auto displayed = settings_;
-        displayed.autostart = *actual_startup;
+        displayed.autostart = startup.enabled().value_or(settings_.autostart);
         const win32::RuntimeSnapshot snapshot{policy_.target(), paused_};
         editing_ = true; freeze();
-        auto draft = ui::show_settings(nullptr, displayed, elevated_, exclusion_path(), exclusion_path(storage::ExclusionKind::executable));
+        auto draft = ui::show_settings(nullptr, displayed, elevated_, startup, exclusion_path(), exclusion_path(storage::ExclusionKind::executable));
+        const auto actual_startup = startup.enabled(); // Includes an explicit, already-saved path repair.
         bool request_admin = elevated_;
         if (draft) {
             if (hotkey_->prepare(draft->settings.modifiers, draft->settings.key, error)) {
                 bool startup_changed = false;
-                const bool startup_ok = draft->settings.autostart == *actual_startup ||
+                const bool startup_ok = !actual_startup || draft->settings.autostart == *actual_startup ||
                     (startup_changed = win32::set_startup_enabled(draft->settings.autostart, error));
                 if (startup_ok && storage::save_settings(directory_ / L"YinputGuard.ini", draft->settings, error)) {
                     settings_ = draft->settings; request_admin = draft->admin_compatibility;

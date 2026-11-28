@@ -71,14 +71,15 @@ int main() {
     const auto hook_handle = SetWindowsHookExW(WH_CBT, hook, nullptr, GetCurrentThreadId());
     if (!hook_handle) { std::cerr << "Cannot create local dialog test hook\n"; return 2; }
     const yig::storage::Settings original;
-    auto result = yig::ui::show_settings(nullptr, original, false);
+    yig::win32::StartupRegistration startup{yig::win32::StartupState::disabled, {}, {}};
+    auto result = yig::ui::show_settings(nullptr, original, false, startup);
     require(saw_dialog && controls_match, "dialog shows current shortcut, preferences, and ordinary privilege state");
     require(supported_keys_match, "key selector supports space, letters, numbers, and F1-F11 without reserved F12");
     require(!result && original == yig::storage::Settings{}, "cancel returns no draft and leaves caller settings unchanged");
 
     saw_dialog = controls_match = supported_keys_match = false;
     save_changes = true;
-    result = yig::ui::show_settings(nullptr, original, false);
+    result = yig::ui::show_settings(nullptr, original, false, startup);
     require(saw_dialog && controls_match, "ordinary process initializes administrator option as unchecked");
     require(result && result->settings == yig::storage::Settings{MOD_CONTROL | MOD_ALT | MOD_SHIFT, 'J', true, true} &&
             result->admin_compatibility,
@@ -86,7 +87,7 @@ int main() {
 
     saw_dialog = controls_match = false;
     expected_elevated = true;
-    result = yig::ui::show_settings(nullptr, original, true);
+    result = yig::ui::show_settings(nullptr, original, true, startup);
     require(saw_dialog && controls_match, "elevated process initializes administrator option as checked");
     require(result && !result->admin_compatibility, "save can request leaving administrator compatibility");
     UnhookWindowsHookEx(hook_handle);

@@ -213,38 +213,71 @@ bool InstanceLease::release(std::wstring& error) noexcept {
     owner_thread_ = 0;
     return true;
 }
-std::optional<bool> startup_enabled(std::wstring& error) {
-    error.clear();
-    HKEY key{};
-    LSTATUS status = RegOpenKeyExW(HKEY_CURRENT_USER, run_key, 0, KEY_QUERY_VALUE, &key);
-    if (status == ERROR_FILE_NOT_FOUND) return false;
-    if (status != ERROR_SUCCESS) { error = windows_error(L"读取本工具自启动设置", status); return std::nullopt; }
+namespace {
+struct RegistryKey {
+    HKEY value{};
+    ~RegistryKey() { if (value) RegCloseKey(value); }
+};
+StartupRegistration query_startup_registration(HKEY key) {
     DWORD type{}, bytes{};
-    status = RegQueryValueExW(key, run_value, nullptr, &type, nullptr, &bytes);
-    if (status == ERROR_FILE_NOT_FOUND) { RegCloseKey(key); return false; }
-    if (status != ERROR_SUCCESS || type != REG_SZ || bytes > 65536 || bytes < sizeof(wchar_t) || bytes % sizeof(wchar_t) != 0) {
-        RegCloseKey(key); error = L"本工具自启动项格式无效。"; return std::nullopt;
+    auto status = RegQueryValueExW(key, run_value, nullptr, &type, nullptr, &bytes);
+    if (status == ERROR_FILE_NOT_FOUND) return {StartupState::disabled, {}, {}};
+    if (status != ERROR_SUCCESS)
+        return {StartupState::unavailable, {}, windows_error(L"读取自启动项", status)};
+    if (type != REG_SZ || bytes > 65536 || bytes < sizeof(wchar_t) || bytes % sizeof(wchar_t) != 0) {
+        return {StartupState::unavailable, {}, L"自启动项格式无效；其他设置仍可修改。"};
     }
     std::wstring value(bytes / sizeof(wchar_t), L'\0');
     status = RegQueryValueExW(key, run_value, nullptr, &type, reinterpret_cast<BYTE*>(value.data()), &bytes);
-    RegCloseKey(key);
-    if (status != ERROR_SUCCESS) { error = windows_error(L"读取本工具自启动项", status); return std::nullopt; }
+    if (status != ERROR_SUCCESS)
+        return {StartupState::unavailable, {}, windows_error(L"读取自启动项", status)};
     if (type != REG_SZ || bytes < sizeof(wchar_t) || bytes % sizeof(wchar_t) != 0) {
-        error = L"本工具自启动项格式无效，未修改现有条目。"; return std::nullopt;
+        return {StartupState::unavailable, {}, L"自启动项格式无效；其他设置仍可修改。"};
     }
     value.resize(bytes / sizeof(wchar_t));
-    if (value.empty() || value.back() != L'\0') { error = L"本工具自启动项未正确结束。"; return std::nullopt; }
+    if (value.back() != L'\0' || value.find(L'\0') != value.size() - 1)
+        return {StartupState::unavailable, {}, L"自启动项包含无效字符；其他设置仍可修改。"};
     value.pop_back();
+    std::wstring error;
     const auto path = executable_path(error);
-    if (path.empty()) return std::nullopt;
-    // Only absence and the exact command we write are supported transaction
-    // states. This makes a boolean rollback lossless for those states. Different
-    // paths, quoting, argument casing or data must never be overwritten/deleted.
-    if (value != quote_argument(path) + L" --startup") {
-        error = L"现有 YinputGuard 自启动项指向其他位置或使用不同启动命令；为避免覆盖或删除，已拒绝修改。";
-        return std::nullopt;
+    if (path.empty()) return {StartupState::unavailable, {}, std::move(error)};
+    if (value != quote_argument(path) + L" --startup")
+        return {StartupState::conflict, std::move(value),
+                L"现有自启动项指向其他位置或使用不同命令。可更新为当前程序，或保留原样。"};
+    return {StartupState::current, std::move(value), {}};
+}
+}
+StartupRegistration read_startup_registration() {
+    RegistryKey key;
+    const auto status = RegOpenKeyExW(HKEY_CURRENT_USER, run_key, 0, KEY_QUERY_VALUE, &key.value);
+    if (status == ERROR_FILE_NOT_FOUND) return {StartupState::disabled, {}, {}};
+    if (status != ERROR_SUCCESS)
+        return {StartupState::unavailable, {}, windows_error(L"读取自启动设置", status)};
+    return query_startup_registration(key.value);
+}
+bool repair_startup_registration(std::wstring_view expected_command, std::wstring& error) {
+    error.clear();
+    RegistryKey key;
+    auto status = RegOpenKeyExW(HKEY_CURRENT_USER, run_key, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key.value);
+    if (status != ERROR_SUCCESS) { error = windows_error(L"打开自启动项", status); return false; }
+    const auto latest = query_startup_registration(key.value);
+    if (latest.state == StartupState::unavailable) { error = latest.problem; return false; }
+    if (latest.state != StartupState::conflict || latest.command != expected_command) {
+        error = L"自启动项已发生变化，未覆盖。请核对刷新后的内容再操作。";
+        return false;
     }
+    const auto path = executable_path(error);
+    if (path.empty()) return false;
+    const auto command = quote_argument(path) + L" --startup";
+    status = RegSetValueExW(key.value, run_value, 0, REG_SZ, reinterpret_cast<const BYTE*>(command.c_str()),
+                           static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t)));
+    if (status != ERROR_SUCCESS) { error = windows_error(L"更新自启动路径", status); return false; }
     return true;
+}
+std::optional<bool> startup_enabled(std::wstring& error) {
+    const auto registration = read_startup_registration();
+    error = registration.problem;
+    return registration.enabled();
 }
 bool set_startup_enabled(bool enabled, std::wstring& error) {
     error.clear();

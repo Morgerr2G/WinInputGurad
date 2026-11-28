@@ -73,8 +73,23 @@ bool valid_handoff_id(std::wstring_view id) noexcept;
 
 // Reads/writes ONLY this application's HKCU Run value. No enumeration of other
 // values, no startup task/service, and never invoked implicitly by this module.
-// Supported states are absence and our exact REG_SZ startup command. A foreign
-// or malformed existing value returns nullopt and is never overwritten/deleted.
+enum class StartupState { disabled, current, conflict, unavailable };
+struct StartupRegistration {
+    StartupState state{StartupState::unavailable};
+    std::wstring command;
+    std::wstring problem;
+    [[nodiscard]] std::optional<bool> enabled() const noexcept {
+        if (state == StartupState::disabled) return false;
+        if (state == StartupState::current) return true;
+        return std::nullopt;
+    }
+};
+StartupRegistration read_startup_registration();
+// Explicit user repair only. Rechecks the displayed command immediately before
+// replacing it; stale snapshots, malformed values and read failures are refused.
+bool repair_startup_registration(std::wstring_view expected_command, std::wstring& error);
+// Ordinary checkbox changes still refuse to overwrite/delete a conflicting or
+// malformed value. Absence and the exact current command support bool rollback.
 std::optional<bool> startup_enabled(std::wstring& error);
 bool set_startup_enabled(bool enabled, std::wstring& error);
 

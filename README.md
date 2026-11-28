@@ -8,13 +8,17 @@ Windows 11 x64 微软拼音中英文状态保持工具，使用 C++20 和 Win32 
 
 ## 使用
 
-1. 将 `YinputGuard.exe` 与 `YinputGuard.ImeBridge.dll` 放在同一可写目录，运行 EXE。
+1. 将发布包完整解压到可写目录，保留同目录的 `YinputGuard.exe`、`YinputGuard.ImeBridge.dll`、`YinputGuard.BridgeHost32.exe` 和 `YinputGuard.ImeBridge32.dll`，运行 `YinputGuard.exe`。
 2. 默认按 **Ctrl + 空格** 切换中英文，也可通过托盘菜单切换或暂停。
 3. 双击托盘打开设置，修改快捷键或管理排除名单。
 
 托盘“中／英”表示目标状态，绿色表示最近一次同步已验证，橙色表示等待或未同步。“停”表示暂停，“免”表示当前程序已排除，“!” 表示名单加载失败。
 
 偏好保存在程序目录的 `YinputGuard.ini`。开机启动和管理员兼容默认关闭；首次运行其他电脑时可能需要安装 Microsoft Visual C++ x64 运行库。
+
+升级或移动程序后，若自启动仍指向旧位置，可在设置中点击“更新为当前程序”，立即更新启动路径。取消其他设置不会撤销这次更新；保留旧启动项也不影响修改其他选项。
+
+自动适配 32 位和 64 位应用，无需手动选择。32 位辅助进程按需启动，使用与主程序相同的权限；缺少辅助文件时会提示无法控制，不会强行切换。
 
 ## 排除名单
 
@@ -44,19 +48,19 @@ Windows 11 x64 微软拼音中英文状态保持工具，使用 C++20 和 Win32 
 
 ## 构建
 
-需要 MSVC C++20、Windows SDK、CMake 3.24+ 和 Ninja。在 **x64 Native Tools Command Prompt for Visual Studio** 中进入项目目录后执行：
+需要 PowerShell 7.2+、MSVC 的 x86/x64 C++ 工具、Windows SDK，以及 Visual Studio 的 CMake/Ninja 工具。用 [构建脚本](tools/build.ps1) 一次构建两种架构，以下路径按实际安装位置替换：
 
 ```powershell
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build
-ctest --test-dir build --output-on-failure
+pwsh -File .\tools\build.ps1 -BuildDirectory C:\Build\YinputGuard `
+  -VisualStudioRoot "C:\Program Files\Microsoft Visual Studio\2022\Community" `
+  -WindowsSdkRoot "C:\Program Files (x86)\Windows Kits\10" -Test
 ```
 
-主程序和桥接 DLL 输出到 `build`。也可使用 [构建脚本](tools/build.ps1)。桥接集成测试会创建独立测试窗口；已有正式实例运行或无法取得焦点时，该组测试会跳过。
+四个运行文件输出到指定构建目录，32 位中间产物位于其 `x86` 子目录。直接配置 CMake 时，需要通过 `YIG_X86_COMPONENTS_DIRECTORY` 提供已构建的 32 位组件。桥接集成测试会创建独立测试窗口；已有正式实例运行或无法取得焦点时，该组测试会跳过。
 
 ## 兼容范围
 
-- 当前面向 Windows 11 x64、x64 应用和微软拼音；x86、ARM64 及其他输入法暂不支持。
+- 当前面向 Windows 11 x64、32 位／64 位应用和微软拼音；ARM64 及其他输入法暂不支持。
 - 管理员程序需开启“管理员程序兼容”；游戏、远程桌面及不同应用的兼容性仍需验证。
 - 自动同步遇到未完成的拼音组合会等待；主动切换会先尝试取消组合，再切换模式。
 - 切换和同步存在延迟，不能保证应用切换瞬间的第一键。同步失败会显示状态，不强行写入。

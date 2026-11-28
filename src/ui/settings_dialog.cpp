@@ -9,7 +9,8 @@ namespace {
 constexpr WORD ctrl_id = 1001, alt_id = 1002, shift_id = 1003, win_id = 1004;
 constexpr WORD key_id = 1005, autostart_id = 1006, diagnostics_id = 1007, admin_id = 1008;
 constexpr WORD status_id = 1009, exclusions_id = 1010, executable_exclusions_id = 1011;
-constexpr WORD static_class = 0x0082, button_class = 0x0080, combo_class = 0x0085;
+constexpr WORD startup_status_id = 1012, startup_command_id = 1013, startup_repair_id = 1014;
+constexpr WORD static_class = 0x0082, button_class = 0x0080, combo_class = 0x0085, edit_class = 0x0081;
 
 // A standard dialog template uses dialog units, so Windows scales the font,
 // controls and spacing together. No pixel-sized controls or custom painting.
@@ -19,7 +20,7 @@ public:
         dword(WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_SETFONT);
         dword(WS_EX_CONTROLPARENT);
         word(0); // Control count, patched by control().
-        word(0); word(0); word(336); word(281);
+        word(0); word(0); word(400); word(312);
         word(0); word(0);
         string(L"YinputGuard 设置");
         word(9);
@@ -57,42 +58,59 @@ private:
 DialogTemplate make_template() {
     DialogTemplate dialog;
     dialog.control(static_class, 0xffff,
-        L"设置切换中英文的快捷键，以及启动和诊断选项。\r\n主设置在点击“保存”后生效，排除名单独立保存。",
-        SS_LEFT, 12, 8, 312, 24);
-    dialog.control(button_class, 0xffff, L"切换快捷键", BS_GROUPBOX, 10, 35, 316, 62);
+        L"设置切换中英文的快捷键，以及启动和诊断选项。\r\n主设置点“保存”生效；名单独立保存，启动路径更新即时生效。",
+        SS_LEFT, 12, 8, 376, 24);
+    dialog.control(button_class, 0xffff, L"切换快捷键", BS_GROUPBOX, 10, 35, 380, 62);
     dialog.control(button_class, ctrl_id, L"Ctrl(&C)", BS_AUTOCHECKBOX | WS_TABSTOP | WS_GROUP, 20, 49, 64, 12);
-    dialog.control(button_class, alt_id, L"Alt(&A)", BS_AUTOCHECKBOX | WS_TABSTOP, 94, 49, 64, 12);
-    dialog.control(button_class, shift_id, L"Shift(&H)", BS_AUTOCHECKBOX | WS_TABSTOP, 168, 49, 64, 12);
-    dialog.control(button_class, win_id, L"Win(&W)", BS_AUTOCHECKBOX | WS_TABSTOP, 242, 49, 64, 12);
+    dialog.control(button_class, alt_id, L"Alt(&A)", BS_AUTOCHECKBOX | WS_TABSTOP, 110, 49, 64, 12);
+    dialog.control(button_class, shift_id, L"Shift(&H)", BS_AUTOCHECKBOX | WS_TABSTOP, 200, 49, 64, 12);
+    dialog.control(button_class, win_id, L"Win(&W)", BS_AUTOCHECKBOX | WS_TABSTOP, 290, 49, 64, 12);
     dialog.control(static_class, 0xffff, L"主键(&K)：", SS_LEFT, 20, 69, 45, 12);
     dialog.control(combo_class, key_id, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 66, 66, 156, 144);
     dialog.control(static_class, 0xffff, L"至少选择一个修饰键；F12 为系统保留键。", SS_LEFT, 20, 85, 296, 10);
-    dialog.control(button_class, 0xffff, L"启动与诊断", BS_GROUPBOX, 10, 103, 316, 49);
+    dialog.control(button_class, 0xffff, L"启动与诊断", BS_GROUPBOX, 10, 103, 380, 82);
     dialog.control(button_class, autostart_id, L"登录 Windows 后自动启动(&L)",
-                   BS_AUTOCHECKBOX | WS_TABSTOP | WS_GROUP, 20, 118, 296, 12);
+                   BS_AUTOCHECKBOX | WS_TABSTOP | WS_GROUP, 20, 118, 240, 12);
     dialog.control(button_class, diagnostics_id, L"启用诊断记录(&D)",
-                   BS_AUTOCHECKBOX | WS_TABSTOP, 20, 136, 296, 12);
-    dialog.control(button_class, 0xffff, L"管理员兼容", BS_GROUPBOX, 10, 158, 316, 58);
+                   BS_AUTOCHECKBOX | WS_TABSTOP, 270, 118, 110, 12);
+    dialog.control(static_class, startup_status_id, L"", SS_LEFT, 20, 135, 360, 22);
+    dialog.control(edit_class, startup_command_id, L"", ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL |
+                   WS_BORDER | WS_VSCROLL | WS_TABSTOP, 20, 159, 224, 20);
+    dialog.control(button_class, startup_repair_id, L"更新为当前程序(&U)", BS_PUSHBUTTON | WS_TABSTOP,
+                   252, 159, 128, 20);
+    dialog.control(button_class, 0xffff, L"管理员兼容", BS_GROUPBOX, 10, 191, 380, 56);
     dialog.control(button_class, admin_id, L"以管理员权限运行（需重启确认）(&M)",
-                   BS_AUTOCHECKBOX | WS_TABSTOP | WS_GROUP, 20, 173, 296, 12);
-    dialog.control(static_class, status_id, L"", SS_LEFT, 20, 191, 296, 20);
+                   BS_AUTOCHECKBOX | WS_TABSTOP | WS_GROUP, 20, 206, 360, 12);
+    dialog.control(static_class, status_id, L"", SS_LEFT, 20, 222, 360, 20);
     dialog.control(button_class, exclusions_id, L"进程名名单…(&P)", BS_PUSHBUTTON | WS_TABSTOP | WS_GROUP,
-                   12, 225, 151, 19);
+                   12, 253, 183, 19);
     dialog.control(button_class, executable_exclusions_id, L"可执行文件名单…(&E)", BS_PUSHBUTTON | WS_TABSTOP,
-                   171, 225, 151, 19);
+                   203, 253, 183, 19);
     dialog.control(button_class, IDOK, L"保存(&S)", BS_DEFPUSHBUTTON | WS_TABSTOP | WS_GROUP,
-                   190, 251, 62, 19);
+                   254, 282, 62, 19);
     dialog.control(button_class, IDCANCEL, L"取消", BS_PUSHBUTTON | WS_TABSTOP,
-                   260, 251, 62, 19);
+                   324, 282, 62, 19);
     return dialog;
 }
 
 struct DialogState {
     SettingsDraft draft;
+    win32::StartupRegistration& startup;
     std::filesystem::path exclusion_path;
     std::filesystem::path executable_exclusion_path;
     bool failed{};
 };
+
+void populate_startup(HWND dialog, const win32::StartupRegistration& startup) {
+    const auto enabled = startup.enabled();
+    EnableWindow(GetDlgItem(dialog, autostart_id), enabled.has_value());
+    CheckDlgButton(dialog, autostart_id, enabled.value_or(false) ? BST_CHECKED : BST_UNCHECKED);
+    EnableWindow(GetDlgItem(dialog, startup_repair_id), startup.state == win32::StartupState::conflict);
+    SetDlgItemTextW(dialog, startup_command_id, startup.command.c_str());
+    const auto message = startup.state == win32::StartupState::current ? L"现有自启动命令（当前程序）：" :
+        startup.state == win32::StartupState::disabled ? L"尚未设置自启动。勾选上方选项并保存后启用。" : startup.problem.c_str();
+    SetDlgItemTextW(dialog, startup_status_id, message);
+}
 
 void center_dialog(HWND dialog) {
     const auto owner = GetWindow(dialog, GW_OWNER);
@@ -114,7 +132,7 @@ bool populate(HWND dialog, const DialogState& state) {
     CheckDlgButton(dialog, alt_id, settings.modifiers & MOD_ALT ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dialog, shift_id, settings.modifiers & MOD_SHIFT ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dialog, win_id, settings.modifiers & MOD_WIN ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(dialog, autostart_id, settings.autostart ? BST_CHECKED : BST_UNCHECKED);
+    populate_startup(dialog, state.startup);
     CheckDlgButton(dialog, diagnostics_id, settings.diagnostics ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dialog, admin_id, state.draft.admin_compatibility ? BST_CHECKED : BST_UNCHECKED);
     EnableWindow(GetDlgItem(dialog, exclusions_id), !state.exclusion_path.empty());
@@ -157,7 +175,8 @@ bool collect(HWND dialog, DialogState& state) {
     if (IsDlgButtonChecked(dialog, shift_id) == BST_CHECKED) settings.modifiers |= MOD_SHIFT;
     if (IsDlgButtonChecked(dialog, win_id) == BST_CHECKED) settings.modifiers |= MOD_WIN;
     settings.key = key == CB_ERR ? 0 : static_cast<UINT>(key);
-    settings.autostart = IsDlgButtonChecked(dialog, autostart_id) == BST_CHECKED;
+    settings.autostart = state.startup.enabled().has_value() ?
+        IsDlgButtonChecked(dialog, autostart_id) == BST_CHECKED : state.draft.settings.autostart;
     settings.diagnostics = IsDlgButtonChecked(dialog, diagnostics_id) == BST_CHECKED;
     std::wstring error;
     if (!storage::validate_settings(settings, error)) {
@@ -187,6 +206,17 @@ INT_PTR CALLBACK dialog_proc(HWND dialog, UINT message, WPARAM wparam, LPARAM lp
             }
             return TRUE;
         case WM_COMMAND:
+            if (LOWORD(wparam) == startup_repair_id) {
+                if (state->startup.state != win32::StartupState::conflict) return TRUE;
+                std::wstring error;
+                const bool updated = win32::repair_startup_registration(state->startup.command, error);
+                state->startup = win32::read_startup_registration();
+                populate_startup(dialog, state->startup);
+                SetDlgItemTextW(dialog, startup_status_id, updated && state->startup.state == win32::StartupState::current ?
+                    L"已更新为当前程序并立即生效；取消其他设置不会撤销。" :
+                    !error.empty() ? error.c_str() : L"自启动项再次发生变化，请核对当前内容。");
+                return TRUE;
+            }
             if (LOWORD(wparam) == exclusions_id) {
                 if (!state->exclusion_path.empty()) show_exclusions(dialog, state->exclusion_path);
                 return TRUE;
@@ -219,11 +249,12 @@ INT_PTR CALLBACK dialog_proc(HWND dialog, UINT message, WPARAM wparam, LPARAM lp
 }
 
 std::optional<SettingsDraft> show_settings(HWND owner, const storage::Settings& current, bool elevated,
+                                          win32::StartupRegistration& startup,
                                           const std::filesystem::path& exclusion_path,
                                           const std::filesystem::path& executable_exclusion_path) {
     try {
         const auto dialog = make_template();
-        DialogState state{{current, elevated}, exclusion_path, executable_exclusion_path};
+        DialogState state{{current, elevated}, startup, exclusion_path, executable_exclusion_path};
         const auto result = DialogBoxIndirectParamW(GetModuleHandleW(nullptr), dialog.data(), owner,
                                                     dialog_proc, reinterpret_cast<LPARAM>(&state));
         if (result == IDOK && !state.failed) return state.draft;

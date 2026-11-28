@@ -8,13 +8,17 @@ Choose a target mode using a keyboard shortcut or the system tray. YinputGuard t
 
 ## Usage
 
-1. Place `YinputGuard.exe` and `YinputGuard.ImeBridge.dll` in the same writable directory, then run the EXE.
+1. Extract the complete release package into a writable directory. Keep `YinputGuard.exe`, `YinputGuard.ImeBridge.dll`, `YinputGuard.BridgeHost32.exe`, and `YinputGuard.ImeBridge32.dll` in that directory, then run `YinputGuard.exe`.
 2. Press **Ctrl + Space** to switch between Chinese and English. You can also switch modes or pause control from the tray menu.
 3. Double-click the tray icon to open settings, change the shortcut, or manage exclusions.
 
 The tray labels “中” (Chinese) and “英” (English) show the target mode. Green means the most recent synchronization was verified; orange means waiting or not synchronized. “停” means paused, “免” means the current app is excluded, and “!” indicates an exclusion list could not be loaded.
 
 Preferences are stored in `YinputGuard.ini` next to the EXE. Startup at sign-in and administrator compatibility are disabled by default. Running on another PC may require the Microsoft Visual C++ x64 Redistributable.
+
+After upgrading or moving the app, use “更新为当前程序” (Update to current program) in settings if the startup entry still points to the old location. This takes effect immediately and is not undone by cancelling other settings. You can also keep the old entry and change other preferences.
+
+The correct bridge is selected automatically for 32-bit and 64-bit applications. The 32-bit helper starts on demand with the same privileges as the main application. Missing companion files are reported without forcing an input mode change.
 
 ## Exclusion lists
 
@@ -44,19 +48,19 @@ Each list is saved independently of the main settings. If either file is invalid
 
 ## Building
 
-Requires MSVC with C++20 support, the Windows SDK, CMake 3.24+, and Ninja. Open an **x64 Native Tools Command Prompt for Visual Studio**, navigate to the project directory, and run:
+Requires PowerShell 7.2+, the MSVC x86/x64 C++ tools, the Windows SDK, and Visual Studio's CMake/Ninja tools. Use the [build script](tools/build.ps1) to build both architectures. Adjust these paths to match your installation:
 
 ```powershell
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build
-ctest --test-dir build --output-on-failure
+pwsh -File .\tools\build.ps1 -BuildDirectory C:\Build\YinputGuard `
+  -VisualStudioRoot "C:\Program Files\Microsoft Visual Studio\2022\Community" `
+  -WindowsSdkRoot "C:\Program Files (x86)\Windows Kits\10" -Test
 ```
 
-The application and bridge DLL are generated in `build`. Alternatively, use the [build script](tools/build.ps1). The bridge integration test creates a separate test window; it is skipped if another production instance is running or the test cannot obtain focus.
+The four runtime files are placed in the specified build directory; 32-bit build artifacts stay in its `x86` subdirectory. Direct CMake builds need `YIG_X86_COMPONENTS_DIRECTORY` pointing to prebuilt 32-bit components. Bridge integration tests create separate test windows; they are skipped if another production instance is running or the tests cannot obtain focus.
 
 ## Compatibility
 
-- Targets Windows 11 x64, x64 applications, and Microsoft Pinyin. x86, ARM64, and other input methods are not currently supported.
+- Targets Windows 11 x64, 32-bit/64-bit applications, and Microsoft Pinyin. ARM64 and other input methods are not currently supported.
 - Elevated applications require the administrator compatibility option. Compatibility with games, remote desktop sessions, and individual applications still needs verification.
 - Automatic synchronization waits while a Pinyin composition is active. A manual switch first attempts to cancel the composition, then changes the mode.
 - Switching and synchronization are asynchronous, so the first keystroke immediately after switching applications is not guaranteed to use the target mode. Failed synchronization is reported rather than forcing a change.

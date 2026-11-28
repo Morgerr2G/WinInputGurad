@@ -1,4 +1,5 @@
 #include "platform/win32/bridge_client.h"
+#include "platform/win32/bridge_host_process.h"
 #include <bcrypt.h>
 #include <array>
 #include <cstring>
@@ -12,8 +13,12 @@ struct BridgeClient::Impl {
     bridge::Channel* channel{};
     HHOOK hook{};
     HMODULE module{};
+    BridgeHostProcess host;
+    bool uses_host{};
     bool failed{};
     ~Impl() {
+        if (channel) InterlockedExchange(&channel->valid, 0);
+        host.stop();
         if (hook) UnhookWindowsHookEx(hook);
         if (remote_section && process) {
             HANDLE local{};
@@ -27,7 +32,7 @@ struct BridgeClient::Impl {
     }
 };
 BridgeClient::BridgeClient() = default;
-BridgeClient::~BridgeClient() = default;
+BridgeClient::~BridgeClient() { disconnect(); }
 void BridgeClient::cancel_pending() {
     std::lock_guard lock(mutex_);
     if (impl_) InterlockedExchange(&impl_->channel->valid, 0);
@@ -38,28 +43,40 @@ bool BridgeClient::quiescent() {
     const auto working = [](const auto& state) {
         return InterlockedCompareExchange(&state->channel->state, 0, 0) == bridge::working;
     };
-    std::erase_if(retired_, [&](const auto& state) { return !working(state); });
-    return (!impl_ || !working(impl_)) && retired_.empty();
+    // Called from the UI during handoff. Observe only: destroying a completed
+    // connection may wait for its helper and must stay on the worker path.
+    return (!impl_ || !working(impl_)) && std::none_of(retired_.begin(), retired_.end(), working);
 }
 void BridgeClient::disconnect() {
-    std::lock_guard lock(mutex_);
-    if (impl_) {
-        InterlockedExchange(&impl_->channel->valid, 0);
-        // Keep a timed-out, executing callback observable until it finishes.
-        if (InterlockedCompareExchange(&impl_->channel->state, 0, 0) == bridge::working)
-            retired_.push_back(std::move(impl_));
-        else impl_.reset();
+    std::vector<std::shared_ptr<Impl>> released;
+    {
+        std::lock_guard lock(mutex_);
+        if (impl_) {
+            InterlockedExchange(&impl_->channel->valid, 0);
+            // Keep a timed-out, executing callback observable until it finishes.
+            if (InterlockedCompareExchange(&impl_->channel->state, 0, 0) == bridge::working)
+                retired_.push_back(std::move(impl_));
+            else released.push_back(std::move(impl_));
+        }
+        for (auto iterator = retired_.begin(); iterator != retired_.end();) {
+            if (InterlockedCompareExchange(&(*iterator)->channel->state, 0, 0) == bridge::working) {
+                ++iterator;
+            } else {
+                released.push_back(std::move(*iterator));
+                iterator = retired_.erase(iterator);
+            }
+        }
     }
-    std::erase_if(retired_, [](const auto& state) {
-        return InterlockedCompareExchange(&state->channel->state, 0, 0) != bridge::working;
-    });
+    // The mutex is released before helper stop/join. cancel_pending() remains
+    // available to the UI even when a helper has stopped responding.
 }
 bool BridgeClient::connect(const InputContext& context, std::wstring& error) {
+    error.clear();
     {
         std::lock_guard lock(mutex_);
         if (impl_ && !impl_->failed && impl_->target.focus == context.focus && impl_->target.thread == context.thread &&
             impl_->target.foreground == context.foreground && impl_->target.process == context.process &&
-            impl_->target.layout == context.layout) return true;
+            impl_->target.layout == context.layout && (!impl_->uses_host || impl_->host.alive())) return true;
     }
     disconnect();
     if (context.process == GetCurrentProcessId()) { error = L"工具自身窗口不受控制"; return false; }
@@ -68,20 +85,16 @@ bool BridgeClient::connect(const InputContext& context, std::wstring& error) {
     if (!state->process) { error = L"无法访问目标进程（权限不足或受保护）"; return false; }
     USHORT process_machine{}, native_machine{};
     if (!IsWow64Process2(state->process, &process_machine, &native_machine) ||
-        process_machine != IMAGE_FILE_MACHINE_UNKNOWN || native_machine != IMAGE_FILE_MACHINE_AMD64) {
-        error = L"当前版本仅支持 x64 应用"; return false;
+        native_machine != IMAGE_FILE_MACHINE_AMD64 ||
+        (process_machine != IMAGE_FILE_MACHINE_UNKNOWN && process_machine != IMAGE_FILE_MACHINE_I386)) {
+        error = L"当前版本支持 x86 和 x64 应用；目标架构不受支持"; return false;
     }
+    state->uses_host = process_machine == IMAGE_FILE_MACHINE_I386;
     std::array<wchar_t, 32768> executable{};
     const DWORD length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
     if (!length || length >= executable.size()) { error = L"无法确定程序目录"; return false; }
     const std::wstring path(executable.data(), length);
-    const auto library = path.substr(0, path.find_last_of(L"\\/") + 1) + L"YinputGuard.ImeBridge.dll";
-    state->module = LoadLibraryExW(library.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!state->module) { error = L"无法加载 YinputGuard.ImeBridge.dll"; return false; }
-    const auto symbol = GetProcAddress(state->module, "YigImeHook");
-    HOOKPROC procedure{}; static_assert(sizeof(procedure) == sizeof(symbol));
-    std::memcpy(&procedure, &symbol, sizeof(procedure));
-    if (!procedure) { error = L"桥接版本不匹配"; return false; }
+    const auto directory = path.substr(0, path.find_last_of(L"\\/") + 1);
     state->section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(bridge::Channel), nullptr);
     if (!state->section) { error = L"无法建立桥接通道"; return false; }
     state->channel = static_cast<bridge::Channel*>(MapViewOfFile(state->section, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(bridge::Channel)));
@@ -89,15 +102,26 @@ bool BridgeClient::connect(const InputContext& context, std::wstring& error) {
     std::construct_at(state->channel);
     auto& channel = *state->channel;
     channel.controller_pid = GetCurrentProcessId(); channel.target_pid = context.process; channel.target_thread = context.thread;
-    channel.foreground = context.foreground; channel.focus = context.focus;
+    channel.foreground = bridge::encode_window(context.foreground); channel.focus = bridge::encode_window(context.focus);
     if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&channel.cookie), sizeof(channel.cookie), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) {
         error = L"无法初始化通道标识"; return false;
     }
     if (!DuplicateHandle(GetCurrentProcess(), state->section, state->process, &state->remote_section, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
         error = L"目标不允许建立桥接通道"; return false;
     }
-    state->hook = SetWindowsHookExW(WH_CALLWNDPROC, procedure, state->module, context.thread);
-    if (!state->hook) { error = L"无法连接目标输入线程"; return false; }
+    if (state->uses_host) {
+        if (!state->host.start(directory, state->section, channel, error)) return false;
+    } else {
+        const auto library = directory + L"YinputGuard.ImeBridge.dll";
+        state->module = LoadLibraryExW(library.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!state->module) { error = L"无法加载 YinputGuard.ImeBridge.dll"; return false; }
+        const auto symbol = GetProcAddress(state->module, "YigImeHook");
+        HOOKPROC procedure{}; static_assert(sizeof(procedure) == sizeof(symbol));
+        std::memcpy(&procedure, &symbol, sizeof(procedure));
+        if (!procedure) { error = L"桥接版本不匹配"; return false; }
+        state->hook = SetWindowsHookExW(WH_CALLWNDPROC, procedure, state->module, context.thread);
+        if (!state->hook) { error = L"无法连接目标输入线程"; return false; }
+    }
     { std::lock_guard lock(mutex_); impl_ = std::move(state); }
     return true;
 }
@@ -108,6 +132,12 @@ std::optional<bridge::Response> BridgeClient::request(bridge::Command command, s
     const auto retained = impl_;
     if (!retained || retained->failed) { error = L"桥接通道不可用"; return std::nullopt; }
     auto& state = *retained;
+    if (state.uses_host && !state.host.alive()) {
+        InterlockedExchange(&state.channel->valid, 0);
+        state.failed = true;
+        error = L"32 位辅助程序已退出，等待重新连接";
+        return std::nullopt;
+    }
     const auto current = foreground_context();
     if (!current || current->focus != state.target.focus || current->thread != state.target.thread ||
         current->process != state.target.process || current->layout != state.target.layout ||
