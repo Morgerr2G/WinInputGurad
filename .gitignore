@@ -1,0 +1,89 @@
+# Build directories
+/build/
+/build-*/
+/build_*/
+/cmake-build-*/
+/out/
+/bin/
+/obj/
+/dist/
+/Debug/
+/Release/
+/RelWithDebInfo/
+/MinSizeRel/
+/x64/
+/x86/
+
+# CMake / Ninja generated files, including accidental in-source builds
+CMakeFiles/
+CMakeScripts/
+CMakeCache.txt
+cmake_install.cmake
+CTestTestfile.cmake
+DartConfiguration.tcl
+install_manifest.txt
+compile_commands.json
+build.ninja
+rules.ninja
+.ninja_deps
+.ninja_log
+/Makefile
+/Testing/
+
+# Compiled binaries and debug information
+*.exe
+*.dll
+*.obj
+*.o
+*.lib
+*.a
+*.exp
+*.pdb
+*.ilk
+*.pch
+*.ipch
+*.idb
+*.iobj
+*.ipdb
+*.res
+*.tlog
+*.lastbuildstate
+/YinputGuard*.zip
+
+# Test output, caches and diagnostics
+/test-data/
+/production-test/
+/tmp/
+/temp/
+/logs/
+/.cache/
+*.log
+*.log.*
+*.dmp
+*.stackdump
+
+# Local implementation and validation notes
+/docs/prototype-results.md
+
+# Local IDE and build preferences
+/.vs/
+/.vscode/
+/CMakeUserPresets.json
+*.user
+*.suo
+*.VC.db
+*.VC.opendb
+
+# Application preferences and exclusion lists generated beside the executable
+YinputGuard.ini
+YinputGuard.ini.tmp.*
+**/data/WhiteListProcess.json
+**/data/WhiteListExecute.json
+**/data/whitelist.json
+.yig-exclusions.*.tmp
+
+# Local environment overrides; keep shareable examples
+.env
+.env.*
+!.env.example
+!.env.sample
