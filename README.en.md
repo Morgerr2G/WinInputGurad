@@ -8,17 +8,29 @@ Choose a target mode using a keyboard shortcut or the system tray. YinputGuard t
 
 ## Usage
 
-1. Extract the complete release package into a writable directory. Keep `YinputGuard.exe`, `YinputGuard.ImeBridge.dll`, `YinputGuard.BridgeHost32.exe`, and `YinputGuard.ImeBridge32.dll` in that directory, then run `YinputGuard.exe`.
+1. Run the installer, or extract the complete portable ZIP into a fixed writable directory and run `YinputGuard.exe`. Both packages provide the same features.
 2. Press **Ctrl + Space** to switch between Chinese and English. You can also switch modes or pause control from the tray menu.
 3. Double-click the tray icon to open settings, change the shortcut, or manage exclusions.
 
 The tray labels “中” (Chinese) and “英” (English) show the target mode. Green means the most recent synchronization was verified; orange means waiting or not synchronized. “停” means paused, “免” means the current app is excluded, and “!” indicates an exclusion list could not be loaded.
+
+A persistent tray identity keeps state changes and privilege transitions on the same icon.
 
 Preferences are stored in `YinputGuard.ini` next to the EXE. Startup at sign-in and administrator compatibility are disabled by default. Running on another PC may require the Microsoft Visual C++ x64 Redistributable.
 
 After upgrading or moving the app, use “更新为当前程序” (Update to current program) in settings if the startup entry still points to the old location. This takes effect immediately and is not undone by cancelling other settings. You can also keep the old entry and change other preferences.
 
 The correct bridge is selected automatically for 32-bit and 64-bit applications. The 32-bit helper starts on demand with the same privileges as the main application. Missing companion files are reported without forcing an input mode change.
+
+## Installation and upgrades
+
+- **Installer**: installs for the current user, defaults to `%LocalAppData%\Programs\YinputGuard`, and allows another local directory. Setup does not request administrator privileges.
+- Upgrades reuse the previous installation directory and preserve configuration. Changing directories migrates the INI, exclusion lists, and a startup entry verified to belong to the previous installation. Conflicting configuration stops migration.
+- Uninstall offers “完全卸载” (complete uninstall, the default) or “保留配置” (keep configuration). Complete uninstall removes only this app's INI, logs, and known exclusion files; other files you added are preserved. Silent uninstall defaults to complete removal; add `/KEEPDATA=1` to retain configuration.
+- Setup removes this app's legacy tray records and only cleans up registered old installation files. It does not delete manually extracted portable directories. Exit YinputGuard from its tray menu before installing or uninstalling.
+- **Portable ZIP**: does not check or migrate previous installations. For upgrades, keep `data` and `YinputGuard.ini` and replace only the four runtime files: `YinputGuard.exe`, `YinputGuard.ImeBridge.dll`, `YinputGuard.BridgeHost32.exe`, and `YinputGuard.ImeBridge32.dll`.
+
+When first switching to the installer, selecting the existing portable directory preserves its configuration. If you choose a different directory, copy `data` and the INI yourself; Setup does not guess their source.
 
 ## Exclusion lists
 
@@ -58,10 +70,22 @@ pwsh -File .\tools\build.ps1 -BuildDirectory C:\Build\YinputGuard `
 
 The four runtime files are placed in the specified build directory; 32-bit build artifacts stay in its `x86` subdirectory. Direct CMake builds need `YIG_X86_COMPONENTS_DIRECTORY` pointing to prebuilt 32-bit components. Bridge integration tests create separate test windows; they are skipped if another production instance is running or the tests cannot obtain focus.
 
+Use Inno Setup 7 and the [packaging script](tools/package.ps1) to generate a portable ZIP and a Setup EXE. Keep build, packaging work, and output directories outside the source tree:
+
+```powershell
+pwsh -File .\tools\package.ps1 -BuildDirectory C:\Build\YinputGuard `
+  -InnoSetupCompiler "C:\Tools\InnoSetup\ISCC.exe" `
+  -WorkDirectory C:\Build\YinputGuard-package -PackageDirectory C:\Releases `
+  -Version 0.5.2
+```
+
+Run installer integration tests with `tests/installer_tests.ps1`, supplying absolute paths for `-BuildDirectory`, `-InnoSetupCompiler`, and `-TestDirectory`. Tests use a separate installation identity and registry paths and do not launch the production app.
+
 ## Compatibility
 
 - Targets Windows 11 x64, 32-bit/64-bit applications, and Microsoft Pinyin. ARM64 and other input methods are not currently supported.
 - Elevated applications require the administrator compatibility option. Compatibility with games, remote desktop sessions, and individual applications still needs verification.
+- After opening Windows Search with the Windows key, use the configured shortcut to switch Microsoft Pinyin. In the search field, only an explicit shortcut can change the system mode. If the search field or the Windows taskbar mode indicator is unavailable, the tray reports that the mode is unverified.
 - Automatic synchronization waits while a Pinyin composition is active. A manual switch first attempts to cancel the composition, then changes the mode.
 - Switching and synchronization are asynchronous, so the first keystroke immediately after switching applications is not guaranteed to use the target mode. Failed synchronization is reported rather than forcing a change.
-- The production application does not simulate keystrokes or read entered text or Pinyin composition text.
+- In Windows Search, a shortcut sends one Escape only after its keys have been released and the focused editor reports an active composition. The application confirms that the composition has ended before invoking the system mode indicator and checking its new state. It does not read the search text or composition text.

@@ -1,5 +1,6 @@
 #include "bridge_fixture.h"
 #include "platform/win32/bridge_client.h"
+#include "platform/win32/hook_cleanup.h"
 #include <TlHelp32.h>
 #include <array>
 #include <chrono>
@@ -114,6 +115,29 @@ public:
     HWND window() const { return channel_ ? fixture_decode(channel_->window) : nullptr; }
     HWND edit() const { return channel_ ? fixture_decode(channel_->edits[0]) : nullptr; }
     DWORD pid() const { return pid_; }
+    bool block_dispatch() const {
+        if (!valid_) return false;
+        ResetEvent(blocked_.value);
+        ResetEvent(release_.value);
+        return PostMessageW(window(), WM_APP + 73, 0, 0) &&
+            WaitForSingleObject(blocked_.value, 1000) == WAIT_OBJECT_0;
+    }
+    void unblock_dispatch() const { SetEvent(release_.value); }
+    bool close_edit() const {
+        if (!valid_) return false;
+        const auto result = send_bounded(edit(), WM_CLOSE, 0, 0, steady_clock::now() + milliseconds(500));
+        return result.status == Access::ok && !IsWindow(edit()) && IsWindow(window());
+    }
+    bool exit_normally() {
+        if (!valid_ || !PostMessageW(window(), WM_CLOSE, 0, 0)) return false;
+        const bool exited = WaitForSingleObject(process_.value, 2000) == WAIT_OBJECT_0;
+        if (exited) {
+            valid_ = false;
+            CloseHandle(process_.value);
+            process_.value = nullptr;
+        }
+        return exited;
+    }
 private:
     Handle section_, ready_, blocked_, waiting_, release_, process_;
     FixtureChannel* channel_{};
@@ -528,9 +552,168 @@ void test_cancellation_latency() {
     require(client.quiescent() && own_helpers().empty(), "the delayed disconnect ultimately reaps only its owned helper");
     require(!IsWindowVisible(fixture.window()), "the cancellation-latency fixture remains hidden");
 }
+
+void test_disconnect_releases_library(bool x86, bool blocked, bool destroyed_focus = false) {
+    std::cout << "CLEANUP_VARIANT " << (destroyed_focus ? "destroyed-focus" : blocked ? "blocked" : "idle") << '\n';
+    const auto library = executable_path().parent_path() /
+        (x86 ? L"YinputGuard.ImeBridge32.dll" : L"YinputGuard.ImeBridge.dll");
+    const auto backup = library.native() + L".cleanup-test-backup";
+    std::error_code file_error;
+    const bool backed_up = std::filesystem::copy_file(library, backup,
+        std::filesystem::copy_options::overwrite_existing, file_error);
+    require(backed_up, "backs up only the isolated test directory's bridge library");
+    if (!backed_up) return;
+    bool deleted{};
+    {
+        HiddenFixture fixture;
+        const bool started = fixture.start(x86);
+        require(started, "starts an owned hidden idle target for DLL cleanup");
+        const auto context = fixture.context();
+        if (started && context) {
+            BridgeClient client;
+            std::wstring error;
+            const bool connected = client.connect(*context, error);
+            require(connected, "production BridgeClient installs the target's hook");
+            if (connected) {
+                const auto dispatched = send_bounded(fixture.edit(), WM_NULL, 0, 0,
+                    steady_clock::now() + milliseconds(500));
+                require(dispatched.status == Access::ok && loaded_bridge(fixture.pid(), x86),
+                        "a harmless message loads the actual bridge into only the owned fixture");
+                SetLastError(0);
+                deleted = DeleteFileW(library.c_str()) != FALSE;
+                require(!deleted && GetLastError() == ERROR_ACCESS_DENIED,
+                        "the loaded bridge file cannot be deleted before disconnect");
+                if (destroyed_focus) {
+                    require(fixture.close_edit() && loaded_bridge(fixture.pid(), x86),
+                            "destroying only the old focus child leaves the target thread and its hook DLL alive");
+                }
+                if (blocked) require(fixture.block_dispatch(), "holds only the owned target's dispatch during cleanup");
+                const auto begin = steady_clock::now();
+                client.disconnect();
+                const auto elapsed = duration_cast<milliseconds>(steady_clock::now() - begin);
+                std::cout << "DISCONNECT_MS " << elapsed.count() << '\n';
+                require(elapsed < milliseconds(1000), "disconnect has a bounded cleanup wait");
+                if (blocked) fixture.unblock_dispatch();
+                const auto deadline = steady_clock::now() + milliseconds(500);
+                while (!deleted && steady_clock::now() < deadline) {
+                    deleted = DeleteFileW(library.c_str()) != FALSE;
+                    if (!deleted) Sleep(10); // No message is sent by the test after disconnect.
+                }
+                require(deleted && !loaded_bridge(fixture.pid(), x86),
+                        "production disconnect releases the DLL once the owned target can dispatch, without another test message");
+                require(IsWindow(fixture.window()) && !IsWindowVisible(fixture.window()),
+                        "cleanup leaves the owned target alive and hidden");
+                require(own_helpers().empty(), "disconnect leaves no owned x86 helper running");
+            }
+        }
+    }
+    if (deleted) {
+        file_error.clear();
+        require(std::filesystem::copy_file(backup, library,
+                    std::filesystem::copy_options::overwrite_existing, file_error),
+                "restores the isolated bridge file after the deletion assertion");
+    }
+    file_error.clear();
+    require(std::filesystem::remove(backup, file_error), "removes only the test's temporary DLL backup");
+}
+
+LRESULT CALLBACK cleanup_test_hook(int code, WPARAM wparam, LPARAM lparam) {
+    return CallNextHookEx(nullptr, code, wparam, lparam);
+}
+void test_cleanup_ownership_guards() {
+    HMODULE no_module{};
+    const auto install = [] { return SetWindowsHookExW(WH_CALLWNDPROC, cleanup_test_hook, nullptr, GetCurrentThreadId()); };
+    HHOOK stale = install();
+    require(stale && UnhookWindowsHookEx(stale), "creates then removes only the test thread's own hook");
+    if (!stale) return;
+    require(unhook_and_wake(stale, no_module, {}, steady_clock::now() + milliseconds(50)) && !stale,
+            "ERROR_INVALID_HOOK_HANDLE confirms an already-removed hook instead of poisoning future connections");
+
+    WNDCLASSW window_class{};
+    window_class.hInstance = GetModuleHandleW(nullptr);
+    window_class.lpfnWndProc = DefWindowProcW;
+    window_class.lpszClassName = L"YinputGuard.CleanupOwnershipTest";
+    const bool registered = RegisterClassW(&window_class) != 0;
+    require(registered, "registers an isolated cleanup-ownership window class");
+    if (!registered) return;
+    HWND window = CreateWindowExW(WS_EX_NOACTIVATE, window_class.lpszClassName, L"Hidden cleanup ownership fixture",
+        0, 0, 0, 0, 0, nullptr, nullptr, window_class.hInstance, nullptr);
+    require(window != nullptr, "creates an invisible ownership-check window");
+    if (window) {
+        const auto queued_null = [&] {
+            // A 0..0 message filter means all messages, not just WM_NULL.
+            MSG message{};
+            bool found{};
+            while (PeekMessageW(&message, window, 0, 0, PM_REMOVE)) {
+                if (message.message == WM_NULL) found = true;
+                else DispatchMessageW(&message);
+            }
+            return found;
+        };
+        HHOOK wrong_process = install();
+        require(wrong_process && unhook_and_wake(wrong_process, no_module, {window, nullptr, GetCurrentProcessId() + 1,
+                    GetCurrentThreadId(), nullptr}, steady_clock::now() + milliseconds(50)) && !wrong_process &&
+                    !queued_null(),
+                "successful unhook does not wake a window with a mismatched PID");
+        HHOOK wrong_thread = install();
+        require(wrong_thread && unhook_and_wake(wrong_thread, no_module, {window, nullptr, GetCurrentProcessId(),
+                    GetCurrentThreadId() + 1, nullptr}, steady_clock::now() + milliseconds(50)) && !wrong_thread &&
+                    !queued_null(),
+                "successful unhook does not wake a window with a mismatched TID");
+        HHOOK matched = install();
+        require(matched && unhook_and_wake(matched, no_module, {window, nullptr, GetCurrentProcessId(), GetCurrentThreadId(), nullptr},
+                    steady_clock::now() + milliseconds(50)) && !matched &&
+                    queued_null(),
+                "same-thread cleanup uses the nonblocking post fallback instead of an unbounded synchronous call");
+        DestroyWindow(window);
+    }
+    UnregisterClassW(window_class.lpszClassName, window_class.hInstance);
+}
+
+void test_exited_target_allows_reconnect(bool x86) {
+    HiddenFixture first;
+    HiddenFixture second;
+    const bool started = first.start(x86) && second.start(x86);
+    require(started, "starts two owned hidden targets for exited-target cleanup");
+    const auto first_context = first.context();
+    const auto second_context = second.context();
+    if (!started || !first_context || !second_context) return;
+    BridgeClient client;
+    std::wstring error;
+    const bool connected = client.connect(*first_context, error);
+    require(connected, "connects the production bridge to the first owned target");
+    if (!connected) return;
+    require(send_bounded(first.edit(), WM_NULL, 0, 0, steady_clock::now() + milliseconds(500)).status == Access::ok &&
+                loaded_bridge(first.pid(), x86), "loads the first target's bridge before normal target exit");
+    require(first.exit_normally(), "only the first owned target exits normally");
+    const bool reconnected = client.connect(*second_context, error);
+    require(reconnected, "an exited target's stale hook does not prevent connecting to another owned target");
+    if (reconnected) {
+        require(send_bounded(second.edit(), WM_NULL, 0, 0, steady_clock::now() + milliseconds(500)).status == Access::ok &&
+                    loaded_bridge(second.pid(), x86), "the replacement connection loads the correct bridge into the second target");
+        client.disconnect();
+        const auto deadline = steady_clock::now() + milliseconds(500);
+        while (loaded_bridge(second.pid(), x86) && steady_clock::now() < deadline) Sleep(10);
+        require(!loaded_bridge(second.pid(), x86), "the replacement connection also unloads on production disconnect");
+    }
+}
 }
 
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 2 && (std::wstring_view(argv[1]) == L"--cleanup" ||
+                      std::wstring_view(argv[1]) == L"--cleanup-x86" ||
+                      std::wstring_view(argv[1]) == L"--cleanup-blocked" ||
+                      std::wstring_view(argv[1]) == L"--cleanup-blocked-x86") &&
+        executable_path().filename() == L"YinputGuard.exe") {
+        const std::wstring_view mode(argv[1]);
+        test_cleanup_ownership_guards();
+        test_exited_target_allows_reconnect(mode.ends_with(L"-x86"));
+        test_disconnect_releases_library(mode.ends_with(L"-x86"), mode.find(L"blocked") != mode.npos);
+        if (mode.find(L"blocked") == mode.npos)
+            test_disconnect_releases_library(mode.ends_with(L"-x86"), false, true);
+        std::cout << "RESULT " << checks - failures << " passed, " << failures << " failed; hidden owned fixture only\n";
+        return failures ? 1 : 0;
+    }
     if (argc == 5 && std::wstring_view(argv[1]) == L"--lifetime-owner") {
         try {
             std::array<HANDLE, 3> handles{};

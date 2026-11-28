@@ -85,7 +85,7 @@ try {
             if (-not (Test-Path -LiteralPath $asanRuntime)) { throw "AddressSanitizer runtime is missing: $asanRuntime" }
             Copy-Item -LiteralPath $asanRuntime -Destination $architectureBuildDirectory -Force
             if ($architecture -eq 'x64') {
-                foreach ($testDirectory in @('production-test', 'routing-test', 'routing-missing-helper', 'routing-missing-library')) {
+                foreach ($testDirectory in @('production-test', 'routing-test', 'hook-cleanup-test', 'routing-missing-helper', 'routing-missing-library')) {
                     $destination = Join-Path $BuildDirectory $testDirectory
                     if (Test-Path -LiteralPath $destination -PathType Container) {
                         Copy-Item -LiteralPath $asanRuntime -Destination $destination -Force

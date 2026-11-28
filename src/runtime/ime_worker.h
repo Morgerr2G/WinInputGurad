@@ -21,7 +21,7 @@ class ImeWorker {
 public:
     ImeWorker(HWND notification_window, UINT notification_message);
     ~ImeWorker();
-    void submit(win32::InputContext context, Operation operation);
+    void submit(win32::InputContext context, Operation operation, bool shell_search = false);
     void invalidate();
     void stop();
     bool quiescent();
@@ -32,6 +32,7 @@ private:
         Operation operation;
         std::uint64_t serial{};
         std::shared_ptr<std::atomic<bool>> cancelled;
+        bool shell_search{};
     };
     WorkResult execute(const Job& job, win32::BridgeClient& bridge);
     void loop();

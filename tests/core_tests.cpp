@@ -87,6 +87,26 @@ int main() {
         op = p.begin().value(); p.complete(op.token, Mode::english, Sync::verified);
         check(p.target() == Mode::english, "failed intent must not replay later");
     });
+    test("a Search hotkey survives initial mode discovery and is consumed once", [] {
+        Policy p; p.context_changed(1); p.toggle(0x20);
+        const auto read = p.begin().value();
+        check(!read.desired && !read.hotkey_vk, "initial discovery is read-only");
+        p.complete(read.token, Mode::chinese, Sync::verified);
+        const auto manual = p.begin().value();
+        check(manual.desired == Mode::english && manual.hotkey_vk == 0x20, "apply the original shortcut");
+        check(!p.begin()->hotkey_vk, "background polls cannot repeat it");
+        p.toggle(0x71); p.context_changed(2);
+        check(!p.begin()->hotkey_vk, "a shortcut cannot follow focus");
+        p.toggle(0x71); p.choose(Mode::chinese);
+        check(!p.begin()->hotkey_vk, "a menu command cannot inherit the previous shortcut");
+    });
+    test("an even number of shortcuts before discovery does not cancel new input", [] {
+        Policy p; p.context_changed(1); p.toggle(0x20); p.toggle(0x20);
+        const auto read = p.begin().value(); p.complete(read.token, Mode::chinese, Sync::verified);
+        const auto next = p.begin().value();
+        check(next.desired == Mode::chinese && !next.hotkey_vk && !next.cancel_allowed,
+              "no net switch must not send an Escape");
+    });
     test("context change preserves target but invalidates cancellation", [] {
         Policy p; p.context_changed(1); p.choose(Mode::chinese);
         auto old = p.begin().value(); check(old.cancel_allowed, "explicit command authorized");

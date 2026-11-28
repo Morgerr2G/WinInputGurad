@@ -1,4 +1,5 @@
 #include "platform/win32/bridge_protocol.h"
+#include "platform/win32/hook_cleanup.h"
 #include <shellapi.h>
 #include <array>
 #include <cstring>
@@ -19,7 +20,16 @@ struct Library {
 };
 struct Hook {
     HHOOK value{};
-    ~Hook() { if (value) UnhookWindowsHookEx(value); }
+    HMODULE& library;
+    yig::win32::HookTarget target{};
+    ~Hook() {
+        if (!yig::win32::unhook_and_wake(value, library, target,
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(50))) {
+            // The helper is exiting. Let process teardown release this DLL;
+            // never explicitly unload it while its hook could still be live.
+            library = nullptr;
+        }
+    }
 };
 struct Mapping {
     Channel* value{};
@@ -65,6 +75,9 @@ int run(const std::array<HANDLE, 4>& arguments) {
         machine != IMAGE_FILE_MACHINE_I386 || native != IMAGE_FILE_MACHINE_AMD64 ||
         GetWindowThreadProcessId(decode_window(channel.focus), &window_pid) != channel.target_thread ||
         window_pid != channel.target_pid || channel.target_pid == GetCurrentProcessId()) return fail(ERROR_INVALID_PARAMETER);
+    Handle target_thread{OpenThread(SYNCHRONIZE | THREAD_QUERY_LIMITED_INFORMATION, FALSE, channel.target_thread)};
+    if (!target_thread.value || GetProcessIdOfThread(target_thread.value) != channel.target_pid ||
+        WaitForSingleObject(target_thread.value, 0) != WAIT_TIMEOUT) return fail(ERROR_INVALID_THREAD_ID);
     if (WaitForSingleObject(stop.value, 0) != WAIT_TIMEOUT ||
         InterlockedCompareExchange(&channel.valid, 0, 0) == 0) return fail(ERROR_CANCELLED);
     Library library{LoadLibraryExW((folder + L"YinputGuard.ImeBridge32.dll").c_str(), nullptr,
@@ -75,7 +88,9 @@ int run(const std::array<HANDLE, 4>& arguments) {
     static_assert(sizeof(procedure) == sizeof(symbol));
     std::memcpy(&procedure, &symbol, sizeof(procedure));
     if (!procedure) return fail(ERROR_PROC_NOT_FOUND);
-    Hook hook{SetWindowsHookExW(WH_CALLWNDPROC, procedure, library.value, channel.target_thread)};
+    Hook hook{SetWindowsHookExW(WH_CALLWNDPROC, procedure, library.value, channel.target_thread),
+        library.value, {decode_window(channel.focus), decode_window(channel.foreground),
+            channel.target_pid, channel.target_thread, target_thread.value}};
     if (!hook.value) return fail(GetLastError());
     InterlockedExchange(&channel.helper_state, host_ready);
     SetEvent(ready.value);

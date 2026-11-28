@@ -22,6 +22,7 @@ public:
     bool quiescent();
     void disconnect();
 private:
+    friend struct BridgeClientLifetimeTest;
     struct Impl;
     std::mutex mutex_;
     std::shared_ptr<Impl> impl_;

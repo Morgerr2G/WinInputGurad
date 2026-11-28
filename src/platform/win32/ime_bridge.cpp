@@ -1,4 +1,5 @@
 #include "platform/win32/bridge_protocol.h"
+#include "platform/win32/tsf_composition.h"
 #include <imm.h>
 #include <msctf.h>
 #include <wrl/client.h>
@@ -26,31 +27,56 @@ struct Context {
     explicit Context(HWND w) : window(w), value(ImmGetContext(w)) {}
     ~Context() { if (value) ImmReleaseContext(window, value); }
 };
-bool same_user(HANDLE process) {
-    Handle caller_token, own_token;
-    if (!OpenProcessToken(process, TOKEN_QUERY, &caller_token.value) ||
-        !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &own_token.value)) return false;
+bool same_user_and_session(HANDLE caller_token) {
+    Handle own_token;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &own_token.value)) return false;
+    TOKEN_TYPE type{};
+    DWORD caller_session{}, own_session{}, returned{};
+    if (!GetTokenInformation(caller_token, TokenType, &type, sizeof(type), &returned) || type != TokenPrimary ||
+        !GetTokenInformation(caller_token, TokenSessionId, &caller_session, sizeof(caller_session), &returned) ||
+        !GetTokenInformation(own_token.value, TokenSessionId, &own_session, sizeof(own_session), &returned) ||
+        caller_session != own_session) return false;
     auto user = [](HANDLE token) {
         DWORD size{}; GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+        if (!size || size > 65536) return std::vector<std::byte>{};
         std::vector<std::byte> bytes(size);
-        if (!size || !GetTokenInformation(token, TokenUser, bytes.data(), size, &size)) bytes.clear();
+        if (!GetTokenInformation(token, TokenUser, bytes.data(), size, &size)) bytes.clear();
         return bytes;
     };
-    const auto a = user(caller_token.value), b = user(own_token.value);
+    const auto a = user(caller_token), b = user(own_token.value);
     return !a.empty() && !b.empty() && EqualSid(reinterpret_cast<const TOKEN_USER*>(a.data())->User.Sid,
                                                reinterpret_cast<const TOKEN_USER*>(b.data())->User.Sid);
 }
-bool valid_controller(DWORD pid) {
-    Handle process{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid)};
-    if (!process.value || WaitForSingleObject(process.value, 0) != WAIT_TIMEOUT || !same_user(process.value)) return false;
-    DWORD session{}, current_session{};
-    if (!ProcessIdToSessionId(pid, &session) || !ProcessIdToSessionId(GetCurrentProcessId(), &current_session) ||
-        session != current_session) return false;
-    std::array<wchar_t, 32768> own_path{}, controller_path{};
+bool valid_controller(const Channel& channel) {
+    Handle owned_process, owned_token;
+    HANDLE process{}, token{};
+    if (channel.controller_process_handle || channel.controller_token_handle) {
+        if (!channel.controller_process_handle || !channel.controller_token_handle) return false;
+        process = decode_handle(channel.controller_process_handle);
+        token = decode_handle(channel.controller_token_handle);
+    } else {
+        owned_process.value = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, channel.controller_pid);
+        process = owned_process.value;
+        if (!process || !OpenProcessToken(process, TOKEN_QUERY, &owned_token.value)) return false;
+        token = owned_token.value;
+    }
+    if (!process || GetProcessId(process) != channel.controller_pid ||
+        WaitForSingleObject(process, 0) != WAIT_TIMEOUT || !same_user_and_session(token)) return false;
+    std::array<wchar_t, 32768> own_path{}, own_native_path{}, controller_path{};
     DWORD length = static_cast<DWORD>(controller_path.size());
-    if (!GetModuleFileNameW(module, own_path.data(), static_cast<DWORD>(own_path.size())) ||
-        !QueryFullProcessImageNameW(process.value, 0, controller_path.data(), &length)) return false;
-    const std::wstring path(own_path.data());
+    const DWORD module_length = GetModuleFileNameW(module, own_path.data(), static_cast<DWORD>(own_path.size()));
+    if (!module_length || module_length >= own_path.size() ||
+        !QueryFullProcessImageNameW(process, PROCESS_NAME_NATIVE, controller_path.data(), &length)) return false;
+    // AppContainer may return an NT device path even for a Win32-path query.
+    // Resolve the actual DLL file and compare both sides in the same native
+    // namespace, including installations reached through a directory alias.
+    Handle file{CreateFileW(own_path.data(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+    if (file.value == INVALID_HANDLE_VALUE) { file.value = nullptr; return false; }
+    const DWORD native_length = GetFinalPathNameByHandleW(file.value, own_native_path.data(),
+        static_cast<DWORD>(own_native_path.size()), VOLUME_NAME_NT | FILE_NAME_NORMALIZED);
+    if (!native_length || native_length >= own_native_path.size()) return false;
+    const std::wstring path(own_native_path.data(), native_length);
     const auto expected = path.substr(0, path.find_last_of(L"\\/") + 1) + L"YinputGuard.exe";
     return CompareStringOrdinal(expected.c_str(), -1, controller_path.data(), -1, TRUE) == CSTR_EQUAL;
 }
@@ -58,8 +84,13 @@ bool current(Channel& channel) {
     const auto now = GetTickCount64();
     if (InterlockedCompareExchange(&channel.valid, 0, 0) == 0 || now >= channel.deadline ||
         channel.deadline - now > 1000 || encode_window(GetForegroundWindow()) != channel.foreground) return false;
-    Handle controller{OpenProcess(SYNCHRONIZE, FALSE, channel.controller_pid)};
-    if (!controller.value || WaitForSingleObject(controller.value, 0) != WAIT_TIMEOUT) return false;
+    Handle owned_controller;
+    HANDLE controller = decode_handle(channel.controller_process_handle);
+    if (!controller) {
+        owned_controller.value = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, channel.controller_pid);
+        controller = owned_controller.value;
+    }
+    if (!controller || GetProcessId(controller) != channel.controller_pid || WaitForSingleObject(controller, 0) != WAIT_TIMEOUT) return false;
     DWORD pid{};
     const auto thread = GetWindowThreadProcessId(decode_window(channel.focus), &pid);
     GUITHREADINFO info{sizeof(GUITHREADINFO)};
@@ -90,16 +121,9 @@ Response observe(HWND window) {
     ComPtr<ITfThreadMgr> manager;
     ComPtr<ITfDocumentMgr> document;
     ComPtr<ITfContext> top;
-    ComPtr<ITfContextComposition> compositions;
-    ComPtr<IEnumITfCompositionView> enumeration;
     if (SUCCEEDED(CoCreateInstance(CLSID_TF_ThreadMgr, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&manager))) &&
-        manager->GetFocus(&document) == S_OK && document && document->GetTop(&top) == S_OK && top &&
-        SUCCEEDED(top.As(&compositions)) && compositions->EnumCompositions(&enumeration) == S_OK) {
-        ComPtr<ITfCompositionView> composition;
-        ULONG count{};
-        const HRESULT status = enumeration->Next(1, &composition, &count);
-        if (status == S_OK && count != 0) r.composition = 1;
-        else if (status == S_FALSE) r.composition = bytes > 0 ? 1 : 0;
+        manager->GetFocus(&document) == S_OK && document && document->GetTop(&top) == S_OK && top) {
+        r.composition = yig::win32::composition_from_context(top.Get(), bytes);
     }
     r.status = r.composition < 0 ? Status::composition_unknown : Status::ok;
     return r;
@@ -154,7 +178,7 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK YigImeHook(int code, WPARAM wp
                     InterlockedCompareExchange(&channel->state, working, pending) == pending) {
                     executing = true;
                     try {
-                        channel->response = valid_controller(channel->controller_pid) ? execute(*channel) : Response{};
+                        channel->response = valid_controller(*channel) ? execute(*channel) : Response{};
                     } catch (...) { channel->response = {}; }
                     InterlockedExchange(&channel->state, complete);
                     executing = false;

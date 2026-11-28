@@ -12,13 +12,14 @@ struct Operation {
     Token token;
     std::optional<Mode> desired;
     bool cancel_allowed{};
+    std::uint32_t hotkey_vk{}; // Nonzero only on the operation caused by this shortcut.
 };
 enum class Sync { waiting, verified, unsynchronized, unsupported, paused };
 class Policy {
 public:
     void context_changed(std::uint64_t id);
     void choose(Mode mode);
-    void toggle();
+    void toggle(std::uint32_t virtual_key = 0);
     void pause();
     void resume();
     std::optional<Operation> begin();
@@ -32,6 +33,7 @@ private:
     std::optional<Mode> target_;
     std::uint64_t pending_toggles_{};
     bool cancel_pending_{};
+    std::uint32_t pending_hotkey_{};
     bool paused_{};
     Sync sync_{Sync::waiting};
 };

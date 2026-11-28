@@ -1,4 +1,5 @@
 #include "runtime/ime_worker.h"
+#include "platform/win32/search_ime.h"
 #include <chrono>
 #include <utility>
 
@@ -16,14 +17,14 @@ void ImeWorker::stop() {
     if (thread_.joinable()) thread_.join();
 }
 bool ImeWorker::quiescent() { return client_.quiescent(); }
-void ImeWorker::submit(win32::InputContext context, Operation operation) {
+void ImeWorker::submit(win32::InputContext context, Operation operation, bool shell_search) {
     {
         std::lock_guard lock(mutex_);
         if (stopping_) return;
         if (active_cancellation_) active_cancellation_->store(true);
         client_.cancel_pending();
         active_cancellation_ = std::make_shared<std::atomic<bool>>(false);
-        results_.clear(); pending_ = Job{context, operation, ++serial_, active_cancellation_};
+        results_.clear(); pending_ = Job{context, operation, ++serial_, active_cancellation_, shell_search};
     }
     condition_.notify_one();
 }
@@ -47,6 +48,24 @@ WorkResult ImeWorker::execute(const Job& job, win32::BridgeClient& client) {
     if (!valid()) return result;
     if (!client.connect(job.context, result.detail)) { result.sync = Sync::unsupported; return result; }
     auto response = client.request(Command::query, result.detail, job.cancelled);
+    if (job.shell_search) {
+        // The bridge can identify the active profile on the input thread.
+        // Its IMM composition and conversion flags cannot describe this XAML editor.
+        if (!valid()) return result;
+        if (!response || !response->pinyin) {
+            result.sync = Sync::unsupported;
+            if (result.detail.empty()) result.detail = L"无法确认搜索框正在使用微软拼音";
+            return result;
+        }
+        const auto confirm_pinyin = [&] {
+            if (!valid()) return false;
+            auto current = client.request(Command::query, result.detail, job.cancelled);
+            return valid() && current && current->pinyin;
+        };
+        result.sync = win32::sync_search_ime(job.context, job.operation, *job.cancelled, confirm_pinyin,
+                                             result.observed, result.detail);
+        return result;
+    }
     const auto observe = [&]() {
         if (!response || response->status != Status::ok || !response->pinyin || !response->conversion_ok || response->composition < 0) {
             if (result.detail.empty()) result.detail = L"当前控件或输入法无法安全控制";

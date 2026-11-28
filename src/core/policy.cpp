@@ -10,6 +10,7 @@ void Policy::context_changed(std::uint64_t id) {
     ++version_.context;
     pending_toggles_ = 0;
     cancel_pending_ = false;
+    pending_hotkey_ = 0;
     if (!paused_) sync_ = Sync::waiting;
 }
 void Policy::choose(Mode mode) {
@@ -17,14 +18,16 @@ void Policy::choose(Mode mode) {
     target_ = mode;
     pending_toggles_ = 0;
     cancel_pending_ = !paused_ && context_id_ != 0;
+    pending_hotkey_ = 0;
     if (!paused_) sync_ = Sync::waiting;
 }
-void Policy::toggle() {
+void Policy::toggle(std::uint32_t virtual_key) {
     if (paused_) return;
     ++version_.intent;
     if (target_) target_ = opposite(*target_);
     else if (context_id_ != 0) ++pending_toggles_;
     cancel_pending_ = context_id_ != 0;
+    pending_hotkey_ = cancel_pending_ ? virtual_key : 0;
     sync_ = Sync::waiting;
 }
 void Policy::pause() {
@@ -32,6 +35,7 @@ void Policy::pause() {
     paused_ = true;
     pending_toggles_ = 0;
     cancel_pending_ = false;
+    pending_hotkey_ = 0;
     sync_ = Sync::paused;
 }
 void Policy::resume() {
@@ -40,6 +44,7 @@ void Policy::resume() {
     target_.reset();
     pending_toggles_ = 0;
     cancel_pending_ = false;
+    pending_hotkey_ = 0;
     sync_ = Sync::waiting;
 }
 std::optional<Operation> Policy::begin() {
@@ -47,7 +52,8 @@ std::optional<Operation> Policy::begin() {
     ++version_.operation;
     // Initialization only reads; preserve the one-shot intent until its target is known.
     const bool cancel = target_ ? std::exchange(cancel_pending_, false) : false;
-    return Operation{version_, target_, cancel};
+    const auto key = target_ ? std::exchange(pending_hotkey_, 0U) : 0U;
+    return Operation{version_, target_, cancel, key};
 }
 bool Policy::complete(Token token, std::optional<Mode> observed, Sync result) {
     if (!current(token)) return false;
@@ -56,9 +62,11 @@ bool Policy::complete(Token token, std::optional<Mode> observed, Sync result) {
     if (!target_) {
         if (observed) {
             target_ = (pending_toggles_ % 2 != 0) ? opposite(*observed) : *observed;
-            if (pending_toggles_ != 0) sync_ = Sync::waiting;
-        } else {
+            if (pending_toggles_ % 2 != 0) sync_ = Sync::waiting;
+        }
+        if (!observed || pending_toggles_ % 2 == 0) {
             cancel_pending_ = false;
+            pending_hotkey_ = 0;
         }
         pending_toggles_ = 0;
     }

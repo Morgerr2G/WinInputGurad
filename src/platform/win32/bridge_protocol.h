@@ -5,9 +5,9 @@
 #include <type_traits>
 
 namespace yig::win32::bridge {
-inline constexpr wchar_t message_name[] = L"YinputGuard.ImeBridge.2";
-inline constexpr std::uint32_t signature = 0x59494732;
-inline constexpr std::uint32_t protocol_version = 2;
+inline constexpr wchar_t message_name[] = L"YinputGuard.ImeBridge.3";
+inline constexpr std::uint32_t signature = 0x59494733;
+inline constexpr std::uint32_t protocol_version = 3;
 // Windows user handles use the low 32 bits across WOW64. Never put a native
 // pointer, size_t, WPARAM or HANDLE in the shared wire layout.
 inline std::uint32_t encode_window(HWND window) noexcept {
@@ -15,6 +15,9 @@ inline std::uint32_t encode_window(HWND window) noexcept {
 }
 inline HWND decode_window(std::uint32_t window) noexcept {
     return reinterpret_cast<HWND>(static_cast<std::intptr_t>(static_cast<std::int32_t>(window)));
+}
+inline HANDLE decode_handle(std::uint32_t handle) noexcept {
+    return reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(handle));
 }
 enum class Command : std::uint32_t { query, cancel, english, chinese };
 enum class Status : std::uint32_t { unavailable, ok, stale, unsupported, composition_unknown, composing, unverified };
@@ -38,11 +41,18 @@ struct alignas(8) Channel {
     Response response{};
     volatile LONG helper_state{host_starting};
     DWORD helper_error{};
+    // AppContainer cannot reopen the controller. The controller duplicates
+    // its own process (QUERY_LIMITED_INFORMATION | SYNCHRONIZE) and primary
+    // token (TOKEN_QUERY only) into the target. These are borrowed handles,
+    // never pseudo-handles, SID assertions, or impersonation capabilities.
+    // Ordinary desktop targets leave both fields zero and use OpenProcess.
+    std::uint32_t controller_process_handle{}, controller_token_handle{};
 };
 static_assert(std::is_standard_layout_v<Channel> && std::is_trivially_copyable_v<Channel>);
-static_assert(sizeof(Response) == 28 && sizeof(Channel) == 96 && alignof(Channel) == 8);
+static_assert(sizeof(Response) == 28 && sizeof(Channel) == 104 && alignof(Channel) == 8);
 static_assert(offsetof(Channel, foreground) == 20 && offsetof(Channel, cookie) == 28);
 static_assert(offsetof(Channel, deadline) == 32 && offsetof(Channel, sequence) == 40);
 static_assert(offsetof(Channel, state) == 48 && offsetof(Channel, valid) == 52);
 static_assert(offsetof(Channel, response) == 60 && offsetof(Channel, helper_state) == 88);
+static_assert(offsetof(Channel, controller_process_handle) == 96 && offsetof(Channel, controller_token_handle) == 100);
 }

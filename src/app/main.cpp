@@ -1,6 +1,7 @@
 #include "core/policy.h"
 #include "runtime/ime_worker.h"
 #include "platform/win32/hotkey.h"
+#include "platform/win32/search_ime.h"
 #include "platform/win32/privilege_restart.h"
 #include "storage/settings_store.h"
 #include "storage/exclusion_store.h"
@@ -21,6 +22,9 @@ namespace {
 using namespace yig;
 constexpr wchar_t window_class[] = L"YinputGuard.Controller.1";
 constexpr UINT tray_message = WM_APP + 1, focus_message = WM_APP + 2, result_message = WM_APP + 3;
+// Persistent application identity. Do not regenerate this for a release, mode
+// change, or elevation restart. All Shell operations must use NIF_GUID.
+constexpr GUID tray_guid{0x9977c400, 0xa20e, 0x45b6, {0x86, 0x52, 0x1e, 0x83, 0x32, 0xb6, 0x1b, 0x3b}};
 constexpr UINT cmd_english = 101, cmd_chinese = 102, cmd_pause = 103, cmd_settings = 104,
                cmd_admin = 105, cmd_exclude = 106, cmd_exit = 107, cmd_exclude_execute = 108;
 std::atomic<HWND> event_window{};
@@ -66,9 +70,7 @@ public:
         hotkey_ = std::make_unique<win32::Hotkey>(window_);
         taskbar_created_ = RegisterWindowMessageW(L"TaskbarCreated");
         win32::RuntimeSnapshot restored{};
-        const win32::ControlCallbacks callbacks{[this] { freeze(); },
-            [this](const auto& snapshot, auto& message) { return activate(snapshot, message); },
-            [this](auto& message) { return ready_to_release(message); }};
+        const auto callbacks = handoff_callbacks();
         if (arguments.handoff) {
             if (!win32::accept_handoff(*arguments.handoff, lease_, callbacks, restored, error)) {
                 cleanup(); return 3;
@@ -86,7 +88,10 @@ public:
             0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         WTSRegisterSessionNotification(window_, NOTIFY_FOR_THIS_SESSION);
         SetTimer(window_, 1, 100, nullptr);
-        tray(true);
+        if (!tray_registered_ && !tray(true)) {
+            cleanup();
+            return failure(L"无法创建 YinputGuard 托盘图标。请确认没有其他实例；更换安装目录时请使用安装包处理旧记录。");
+        }
         if (!config_problem_.empty()) notify(L"配置未加载，已暂停。请打开设置修复。");
         else if (!exclusions_ready_) notify(exclusion_error_);
         else notify(L"已启动。右键托盘查看状态和设置；默认 Ctrl + 空格切换。");
@@ -130,6 +135,24 @@ private:
         error = L"目标应用仍在执行输入法调用；已暂停，暂不能交接控制权";
         return false;
     }
+    win32::ControlCallbacks handoff_callbacks() {
+        return {
+            [this] { freeze(); remove_tray(); },
+            [this](const auto& snapshot, auto& error) {
+                if (!activate(snapshot, error)) return false;
+                if (tray(true)) return true;
+                error = L"无法恢复托盘图标，控制权交接未完成。";
+                freeze();
+                return false;
+            },
+            [this](auto& error) {
+                if (!ready_to_release(error)) return false;
+                if (remove_tray()) return true;
+                error = L"尚未释放原托盘图标，已暂停控制权交接。";
+                return false;
+            }
+        };
+    }
     bool activate(const win32::RuntimeSnapshot& snapshot, std::wstring& error) {
         if (!lease_.owns_control()) { error = L"尚未取得控制权"; freeze(); paused_ = true; return false; }
         if (!ready_to_release(error)) { freeze(); paused_ = true; return false; }
@@ -153,7 +176,7 @@ private:
         freeze();
         if (window_) {
             KillTimer(window_, 1); WTSUnRegisterSessionNotification(window_);
-            NOTIFYICONDATAW data{sizeof(data)}; data.hWnd = window_; data.uID = 1; Shell_NotifyIconW(NIM_DELETE, &data);
+            remove_tray();
             DestroyWindow(window_); window_ = nullptr;
         }
         if (icon_) { DestroyIcon(icon_); icon_ = nullptr; }
@@ -289,7 +312,8 @@ private:
         const auto now = GetTickCount64();
         if (!immediate && (busy_ || now < next_check_)) return;
         if (auto operation = policy_.begin()) {
-            worker_->submit(*current_, *operation); busy_ = true; next_check_ = now + 500;
+            worker_->submit(*current_, *operation, win32::is_search_host(current_executable_));
+            busy_ = true; next_check_ = now + 500;
         }
     }
     void choose(std::optional<Mode> mode) {
@@ -303,7 +327,7 @@ private:
         busy_ = false;
         context_captured_at_ = GetTickCount64();
         if (!active_context_ || !allowed()) policy_.context_changed(0);
-        if (mode) policy_.choose(*mode); else policy_.toggle();
+        if (mode) policy_.choose(*mode); else policy_.toggle(settings_.key);
         failures_ = 0; schedule(true); tray();
     }
     void complete() {
@@ -346,16 +370,18 @@ private:
         restarting_ = true;
         const win32::RuntimeSnapshot snapshot{policy_.target(), paused_};
         detail_ = L"正在切换运行权限"; tray();
-        const auto result = win32::restart_with_privilege(elevate, snapshot, lease_,
-            {[this] { freeze(); }, [this](const auto& state, auto& error) { return activate(state, error); },
-             [this](auto& error) { return ready_to_release(error); }});
+        const auto result = win32::restart_with_privilege(elevate, snapshot, lease_, handoff_callbacks());
         restarting_ = false;
         if (result.status == win32::HandoffStatus::switched) { PostQuitMessage(0); return; }
         if (result.status == win32::HandoffStatus::paused_error) {
             handoff_uncertain_ = true; freeze(); paused_ = true;
         }
         detail_ = result.cancelled ? L"已取消权限切换，继续原模式" : result.error;
-        if (!result.cancelled && !result.error.empty()) notify(result.error);
+        if (!tray_registered_ && lease_.owns_control()) tray(true);
+        if (!result.cancelled && !result.error.empty()) {
+            if (tray_registered_) notify(result.error);
+            else MessageBoxW(window_, result.error.c_str(), L"YinputGuard 控制权交接未完成", MB_OK | MB_ICONWARNING);
+        }
         tray();
     }
     void settings() {
@@ -394,8 +420,28 @@ private:
         tray();
         if (request_admin != elevated_) change_privilege(request_admin);
     }
+    NOTIFYICONDATAW tray_data(UINT flags = 0) const noexcept {
+        NOTIFYICONDATAW data{sizeof(data)};
+        data.hWnd = window_; data.uID = 1;
+        data.guidItem = tray_guid; data.uFlags = flags | NIF_GUID;
+        return data;
+    }
+    bool remove_tray() {
+        // NIM_DELETE by GUID can delete another process's icon. An instance
+        // that never registered, or already yielded its icon, must not call it.
+        if (tray_registered_) {
+            auto data = tray_data();
+            if (!Shell_NotifyIconW(NIM_DELETE, &data)) return false;
+        }
+        tray_requested_ = false;
+        next_tray_retry_ = 0;
+        tray_registered_ = false;
+        last_tray_.clear();
+        return true;
+    }
     void notify(const std::wstring& text) {
-        NOTIFYICONDATAW data{sizeof(data)}; data.hWnd = window_; data.uID = 1; data.uFlags = NIF_INFO;
+        if (!tray_registered_) return;
+        auto data = tray_data(NIF_INFO);
         wcsncpy_s(data.szInfoTitle, L"YinputGuard", _TRUNCATE); wcsncpy_s(data.szInfo, text.c_str(), _TRUNCATE);
         data.dwInfoFlags = NIIF_INFO; Shell_NotifyIconW(NIM_MODIFY, &data);
     }
@@ -430,19 +476,33 @@ private:
         DeleteObject(color); DeleteObject(mask);
         return icon ? icon : CopyIcon(LoadIconW(nullptr, IDI_APPLICATION));
     }
-    void tray(bool add = false) {
-        if (!window_) return;
+    bool tray(bool add = false) {
+        if (!window_) return false;
+        if (add) {
+            if (!lease_.owns_control()) return false;
+            tray_requested_ = true;
+        }
+        if (!tray_requested_) return false;
+        if (!add && GetTickCount64() < next_tray_retry_) return false;
         const std::wstring status = L"YinputGuard · " + mode_name(policy_.target()) + (paused_ ? L" · 已暂停" : L"") +
             (elevated_ ? L" · 管理员" : L"") + L"\n" + detail_;
-        if (!add && status == last_tray_) return;
-        last_tray_ = status;
+        if (tray_registered_ && !add && status == last_tray_) {
+            next_tray_retry_ = 0;
+            return true;
+        }
         if (icon_) DestroyIcon(icon_);
         icon_ = state_icon();
-        NOTIFYICONDATAW data{sizeof(data)};
-        data.hWnd = window_; data.uID = 1; data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        auto data = tray_data(NIF_ICON | NIF_MESSAGE | NIF_TIP);
         data.hIcon = icon_; data.uCallbackMessage = tray_message;
         wcsncpy_s(data.szTip, status.c_str(), _TRUNCATE);
-        Shell_NotifyIconW(add ? NIM_ADD : NIM_MODIFY, &data);
+        if (!Shell_NotifyIconW(!tray_registered_ ? NIM_ADD : NIM_MODIFY, &data)) {
+            next_tray_retry_ = GetTickCount64() + 1000;
+            return false;
+        }
+        tray_registered_ = true;
+        next_tray_retry_ = 0;
+        last_tray_ = status;
+        return true;
     }
     void menu() {
         refresh_exclusions(true);
@@ -519,9 +579,19 @@ private:
         refresh_exclusions(true); schedule(true); tray();
     }
     LRESULT handle(UINT message, WPARAM wparam, LPARAM lparam) {
-        if (taskbar_created_ && message == taskbar_created_) { tray(true); return 0; }
+        if (taskbar_created_ && message == taskbar_created_) {
+            // Explorer lost its live registrations. Only the current
+            // controller may restore the persistent identity.
+            tray_registered_ = false; last_tray_.clear();
+            if (tray_requested_ && lease_.owns_control() && !restarting_) tray(true);
+            return 0;
+        }
         switch (message) {
-        case WM_TIMER: schedule(); return 0;
+        case WM_TIMER:
+            if (tray_requested_ && (!tray_registered_ || next_tray_retry_) &&
+                lease_.owns_control() && !restarting_) tray();
+            schedule();
+            return 0;
         case focus_message: {
             const auto source = reinterpret_cast<HWND>(lparam);
             const auto event = static_cast<DWORD>(wparam);
@@ -571,9 +641,9 @@ private:
     HWINEVENTHOOK foreground_hook_{}, focus_hook_{};
     UINT taskbar_created_{};
     std::uint64_t hotkey_since_{};
-    bool elevated_{}, paused_{}, editing_{}, suspended_{}, restarting_{}, busy_{}, menu_open_{}, handoff_uncertain_{}, exclusions_ready_{}, exclusions_prepared_{}, active_context_{};
+    bool elevated_{}, paused_{}, editing_{}, suspended_{}, restarting_{}, busy_{}, menu_open_{}, handoff_uncertain_{}, exclusions_ready_{}, exclusions_prepared_{}, active_context_{}, tray_registered_{}, tray_requested_{};
     unsigned failures_{};
-    std::uint64_t context_epoch_{}, next_check_{}, context_captured_at_{}, next_exclusion_check_{};
+    std::uint64_t context_epoch_{}, next_check_{}, context_captured_at_{}, next_exclusion_check_{}, next_tray_retry_{};
     std::wstring detail_{L"正在初始化"}, config_problem_, last_tray_, current_application_, current_executable_, exclusion_error_;
     std::filesystem::path directory_;
     storage::ExclusionList exclusions_, executable_exclusions_;
