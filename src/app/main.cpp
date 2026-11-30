@@ -327,7 +327,8 @@ private:
         busy_ = false;
         context_captured_at_ = GetTickCount64();
         if (!active_context_ || !allowed()) policy_.context_changed(0);
-        if (mode) policy_.choose(*mode); else policy_.toggle(settings_.key);
+        if (mode) policy_.choose(*mode);
+        else policy_.toggle(settings_.key, win32::is_search_host(current_executable_));
         failures_ = 0; schedule(true); tray();
     }
     void complete() {
@@ -342,9 +343,8 @@ private:
             else if (result.sync == Sync::waiting) next_check_ = GetTickCount64() + 300;
             else { ++failures_; next_check_ = GetTickCount64() + (failures_ >= 3 ? 8000 : 300); }
             if (result.sync == Sync::unsupported) next_check_ = GetTickCount64() + 8000;
-            // Initialization may resolve a queued toggle into a new, unapplied target.
-            if (policy_.sync() == Sync::waiting && result.sync == Sync::verified) next_check_ = 0;
             log(result);
+            if (policy_.manual_action_ready()) schedule(true);
         }
         tray();
     }

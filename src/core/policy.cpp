@@ -21,11 +21,14 @@ void Policy::choose(Mode mode) {
     pending_hotkey_ = 0;
     if (!paused_) sync_ = Sync::waiting;
 }
-void Policy::toggle(std::uint32_t virtual_key) {
+void Policy::toggle(std::uint32_t virtual_key, bool from_current_mode) {
     if (paused_) return;
     ++version_.intent;
-    if (target_) target_ = opposite(*target_);
-    else if (context_id_ != 0) ++pending_toggles_;
+    // Search retains its own mode between shortcuts. Read its starting point
+    // once per burst, then apply successive presses to the outstanding intent.
+    if (context_id_ && (!target_ || pending_toggles_ || (from_current_mode && !pending_hotkey_)))
+        ++pending_toggles_;
+    else if (target_) target_ = opposite(*target_);
     cancel_pending_ = context_id_ != 0;
     pending_hotkey_ = cancel_pending_ ? virtual_key : 0;
     sync_ = Sync::waiting;
@@ -50,26 +53,23 @@ void Policy::resume() {
 std::optional<Operation> Policy::begin() {
     if (paused_ || context_id_ == 0) return std::nullopt;
     ++version_.operation;
-    // Initialization only reads; preserve the one-shot intent until its target is known.
-    const bool cancel = target_ ? std::exchange(cancel_pending_, false) : false;
-    const auto key = target_ ? std::exchange(pending_hotkey_, 0U) : 0U;
-    return Operation{version_, target_, cancel, key};
+    if (!target_ || pending_toggles_) return Operation{version_, std::nullopt, false, 0};
+    const bool cancel = std::exchange(cancel_pending_, false);
+    return Operation{version_, target_, cancel, cancel ? pending_hotkey_ : 0U};
 }
 bool Policy::complete(Token token, std::optional<Mode> observed, Sync result) {
     if (!current(token)) return false;
     ++version_.operation; // Completion consumes the operation; duplicate delivery is stale.
     sync_ = result;
-    if (!target_) {
+    if (!target_ || pending_toggles_) {
         if (observed) {
             target_ = (pending_toggles_ % 2 != 0) ? opposite(*observed) : *observed;
             if (pending_toggles_ % 2 != 0) sync_ = Sync::waiting;
         }
-        if (!observed || pending_toggles_ % 2 == 0) {
-            cancel_pending_ = false;
-            pending_hotkey_ = 0;
-        }
+        if (!observed || pending_toggles_ % 2 == 0) cancel_pending_ = false;
         pending_toggles_ = 0;
     }
+    if (!cancel_pending_) pending_hotkey_ = 0;
     if (sync_ == Sync::verified && (!observed || observed != target_)) sync_ = Sync::unsynchronized;
     return true;
 }
