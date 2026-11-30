@@ -19,13 +19,14 @@ class Policy {
 public:
     void context_changed(std::uint64_t id);
     void choose(Mode mode);
-    void toggle(std::uint32_t virtual_key = 0);
+    void toggle(std::uint32_t virtual_key = 0, bool from_current_mode = false);
     void pause();
     void resume();
     std::optional<Operation> begin();
     bool complete(Token token, std::optional<Mode> observed, Sync result);
     [[nodiscard]] std::optional<Mode> target() const { return target_; }
     [[nodiscard]] Sync sync() const { return sync_; }
+    [[nodiscard]] bool manual_action_ready() const { return cancel_pending_ && !pending_toggles_ && target_.has_value(); }
     [[nodiscard]] bool current(Token token) const;
 private:
     Token version_{};
