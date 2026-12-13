@@ -1,4 +1,5 @@
 #include "platform/win32/search_ime.h"
+#include <imm.h>
 #include <ole2.h>
 #include <UIAutomation.h>
 #include <wrl/client.h>
@@ -41,15 +42,10 @@ std::optional<Mode> label_mode(std::wstring_view label) {
     }
     return {};
 }
-struct Indicator {
-    ComPtr<IUIAutomationElement> element;
-    Mode mode;
-};
-
 class Taskbar {
 public:
     explicit Taskbar(IUIAutomation& automation) : automation_(automation) {}
-    std::optional<Indicator> find_indicator() {
+    std::optional<Mode> find_indicator() {
         const HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
         DWORD shell{};
         if (!tray || !GetWindowThreadProcessId(tray, &pid_) ||
@@ -92,13 +88,13 @@ private:
                 FAILED(item->get_CurrentAutomationId(&id.value)) || id.view() != L"SystemTrayIcon" ||
                 FAILED(item->get_CurrentIsEnabled(&enabled)) || !enabled ||
                 FAILED(item->get_CurrentName(&name.value))) continue;
-            if (const auto mode = label_mode(name.view())) { indicator_ = Indicator{item, *mode}; return; }
+            if (const auto mode = label_mode(name.view())) { indicator_ = mode; return; }
         }
     }
     IUIAutomation& automation_;
     DWORD pid_{};
     ComPtr<IUIAutomationCondition> buttons_;
-    std::optional<Indicator> indicator_;
+    std::optional<Mode> indicator_;
 };
 
 class SearchEdit {
@@ -149,8 +145,7 @@ bool keys_released(UINT shortcut) {
 }
 bool prepare_switch(const SearchEdit& edit, UINT shortcut, const std::function<bool()>& confirm_pinyin) {
     if (shortcut == 0 || shortcut > 255) return false;
-    // Invoking the mode button in an idle field is independent of Ctrl/Shift.
-    // Only an Escape needs to wait for the user's physical keys to come up.
+    // Only Escape sends keyboard input and must wait for the physical shortcut to be released.
     const auto initial = edit.composition();
     if (initial != Composition::active) return initial == Composition::none;
     const auto release_by = std::chrono::steady_clock::now() + 800ms;
@@ -175,6 +170,34 @@ bool prepare_switch(const SearchEdit& edit, UINT shortcut, const std::function<b
         std::this_thread::sleep_for(15ms);
     } while (std::chrono::steady_clock::now() < cancelled_by);
     return false;
+}
+
+bool set_search_mode(const InputContext& context, const SearchEdit& edit, Mode desired,
+                     const std::function<bool()>& confirm_pinyin) {
+    // WM_IME_CONTROL commands understood by the input thread's default IME window.
+    constexpr WPARAM get_conversion = 0x0001, set_conversion = 0x0002;
+    constexpr WPARAM get_open = 0x0005, set_open = 0x0006;
+    const auto deadline = std::chrono::steady_clock::now() + 350ms;
+    const auto control = [&](WPARAM command, LPARAM value = 0) -> MessageResult {
+        DWORD pid{};
+        if (!context.ime || GetWindowThreadProcessId(context.ime, &pid) != context.thread ||
+            pid != context.process || ImmGetDefaultIMEWnd(context.focus) != context.ime ||
+            edit.composition() != Composition::none || std::chrono::steady_clock::now() >= deadline) return {};
+        return send_bounded(context.ime, WM_IME_CONTROL, command, value, deadline);
+    };
+    if (!confirm_pinyin()) return false;
+    if (desired == Mode::chinese) {
+        const auto open = control(get_open);
+        if (open.status != Access::ok) return false;
+        if (!open.value && control(set_open, TRUE).status != Access::ok) return false;
+    }
+    // Opening the IME can change its flags. Preserve width, punctuation and
+    // other conversion settings from the same input thread.
+    const auto conversion = control(get_conversion);
+    if (conversion.status != Access::ok) return false;
+    const auto flags = conversion_for(desired, static_cast<DWORD>(conversion.value));
+    const auto set = control(set_conversion, static_cast<LPARAM>(flags));
+    return set.status == Access::ok && set.value == 0;
 }
 }
 
@@ -203,7 +226,7 @@ Sync sync_search_ime(const InputContext& context, const Operation& operation, co
     if (!edit.bind()) return Sync::unsupported;
     auto indicator = Taskbar(*automation.Get()).find_indicator();
     if (!indicator || !edit.current()) return Sync::unsupported;
-    observed = indicator->mode;
+    observed = indicator;
     if (!operation.desired || !operation.hotkey_vk || !operation.cancel_allowed) {
         const auto composition = edit.composition();
         if (composition == Composition::unknown) { observed.reset(); return Sync::unsupported; }
@@ -218,26 +241,21 @@ Sync sync_search_ime(const InputContext& context, const Operation& operation, co
     if (!prepare_switch(edit, operation.hotkey_vk, confirm_pinyin)) {
         detail = L"搜索焦点、按键释放或候选取消未确认，未切换"; return Sync::unsynchronized;
     }
-    if (!confirm_pinyin()) { detail = L"搜索输入法已变化，未切换"; return Sync::unsynchronized; }
     indicator = Taskbar(*automation.Get()).find_indicator();
     if (!indicator || edit.composition() != Composition::none) {
         detail = L"未确认当前搜索框和系统输入模式"; return Sync::unsynchronized;
     }
-    if (indicator->mode != *operation.desired) {
-        ComPtr<IUIAutomationInvokePattern> invoke;
-        if (FAILED(indicator->element->GetCurrentPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(&invoke))) ||
-            !invoke || edit.composition() != Composition::none || FAILED(invoke->Invoke())) {
-            detail = L"系统输入模式按钮未完成切换"; return Sync::unsynchronized;
-        }
+    if (indicator != operation.desired && !set_search_mode(context, edit, *operation.desired, confirm_pinyin)) {
+        detail = L"搜索输入框未完成模式切换"; return Sync::unsynchronized;
     }
-    // Invoke initiates a toggle. Read the Windows indicator again, and never
-    // invoke a second time to compensate for a delayed shell update.
+    // Read the indicator without activating Explorer. Typing can already
+    // have started a new composition when the requested mode becomes visible.
     const auto verify_by = std::chrono::steady_clock::now() + 500ms;
     do {
         if (!edit.current()) break;
         indicator = Taskbar(*automation.Get()).find_indicator();
-        if (indicator && indicator->mode == *operation.desired && edit.composition() == Composition::none) {
-            observed = indicator->mode; detail = L"已验证系统搜索的微软拼音模式"; return Sync::verified;
+        if (indicator == operation.desired && edit.current() && confirm_pinyin()) {
+            observed = indicator; detail = L"已验证系统搜索的微软拼音模式"; return Sync::verified;
         }
         std::this_thread::sleep_for(20ms);
     } while (std::chrono::steady_clock::now() < verify_by);
