@@ -36,9 +36,11 @@ void CALLBACK focus_event(HWINEVENTHOOK, DWORD event, HWND window, LONG, LONG, D
 std::wstring process_image_path(DWORD pid) {
     win32::UniqueHandle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
     if (!process) return {};
-    std::array<wchar_t, 32768> path{}; DWORD size = static_cast<DWORD>(path.size());
+    std::wstring path(32768, L'\0');
+    DWORD size = static_cast<DWORD>(path.size());
     if (!QueryFullProcessImageNameW(process.get(), 0, path.data(), &size)) return {};
-    return std::wstring(path.data(), size);
+    path.resize(size);
+    return path;
 }
 std::wstring mode_name(std::optional<Mode> mode) {
     return !mode ? L"待识别" : *mode == Mode::chinese ? L"中文" : L"英文";
@@ -615,24 +617,31 @@ private:
             if (lparam == WM_LBUTTONDBLCLK) settings();
             return 0;
         case WM_WTSSESSION_CHANGE:
-            if (wparam == WTS_SESSION_LOCK) suspend();
-            if (wparam == WTS_SESSION_UNLOCK) wake();
+            if (wparam == WTS_SESSION_LOCK) suspend(session_lock);
+            if (wparam == WTS_SESSION_UNLOCK) wake(session_lock);
             return 0;
         case WM_POWERBROADCAST:
-            if (wparam == PBT_APMSUSPEND) suspend();
-            if (wparam == PBT_APMRESUMEAUTOMATIC) wake();
+            if (wparam == PBT_APMSUSPEND) suspend(system_sleep);
+            if (wparam == PBT_APMRESUMEAUTOMATIC) wake(system_sleep);
             return TRUE;
         case WM_CLOSE: PostQuitMessage(0); return 0;
         }
         return DefWindowProcW(window_, message, wparam, lparam);
     }
-    void suspend() {
-        if (suspended_) return;
-        suspended_ = true; before_suspend_ = {policy_.target(), paused_}; freeze(); detail_ = L"会话暂停"; tray();
+    // Session and power notifications can overlap or repeat. Save the target
+    // once and restore it only after both reasons have cleared.
+    enum SuspendReason : unsigned { session_lock = 1, system_sleep = 2 };
+    void suspend(SuspendReason reason) {
+        const bool already_suspended = suspended_ != 0;
+        suspended_ |= reason;
+        if (already_suspended) return;
+        before_suspend_ = {policy_.target(), paused_}; freeze(); detail_ = L"会话暂停"; tray();
     }
-    void wake() {
-        if (!suspended_) return;
-        suspended_ = false; std::wstring error;
+    void wake(SuspendReason reason) {
+        if (!(suspended_ & reason)) return;
+        suspended_ &= ~reason;
+        if (suspended_) return;
+        std::wstring error;
         if (!activate(before_suspend_, error)) detail_ = error;
         tray();
     }
@@ -641,8 +650,8 @@ private:
     HWINEVENTHOOK foreground_hook_{}, focus_hook_{};
     UINT taskbar_created_{};
     std::uint64_t hotkey_since_{};
-    bool elevated_{}, paused_{}, editing_{}, suspended_{}, restarting_{}, busy_{}, menu_open_{}, handoff_uncertain_{}, exclusions_ready_{}, exclusions_prepared_{}, active_context_{}, tray_registered_{}, tray_requested_{};
-    unsigned failures_{};
+    bool elevated_{}, paused_{}, editing_{}, restarting_{}, busy_{}, menu_open_{}, handoff_uncertain_{}, exclusions_ready_{}, exclusions_prepared_{}, active_context_{}, tray_registered_{}, tray_requested_{};
+    unsigned suspended_{}, failures_{};
     std::uint64_t context_epoch_{}, next_check_{}, context_captured_at_{}, next_exclusion_check_{}, next_tray_retry_{};
     std::wstring detail_{L"正在初始化"}, config_problem_, last_tray_, current_application_, current_executable_, exclusion_error_;
     std::filesystem::path directory_;
@@ -660,6 +669,7 @@ private:
 }
 
 #ifndef YIG_APPLICATION_TESTS
+_Use_decl_annotations_
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     const auto initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);

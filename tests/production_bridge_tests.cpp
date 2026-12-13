@@ -174,6 +174,13 @@ int run_fixture(HANDLE section, HANDLE ready, HANDLE blocked, HANDLE waiting, HA
     return 0;
 }
 
+// Match the UE splash thread's stack reservation in a disposable child.
+// Only constrain the window thread, never the controller or the test runner.
+DWORD WINAPI small_stack_fixture(void* argument) {
+    const auto& handles = *static_cast<const std::array<HANDLE, 5>*>(argument);
+    return run_fixture(handles[0], handles[1], handles[2], handles[3], handles[4], true);
+}
+
 #ifndef YIG_FIXTURE_ONLY
 std::filesystem::path executable_path() {
     std::array<wchar_t, 32768> path{};
@@ -734,7 +741,8 @@ int run_tests(bool interactive, bool x86, bool wait_for_focus) {
 
 int wmain(int argc, wchar_t** argv) {
     if (argc == 7 && (std::wstring_view(argv[1]) == L"--fixture" ||
-                      std::wstring_view(argv[1]) == L"--fixture-hidden")) {
+                      std::wstring_view(argv[1]) == L"--fixture-hidden" ||
+                      std::wstring_view(argv[1]) == L"--fixture-small-stack")) {
         try {
             std::array<HANDLE, 5> handles{};
             for (std::size_t index = 0; index < handles.size(); ++index) {
@@ -743,6 +751,15 @@ int wmain(int argc, wchar_t** argv) {
                 if (used != std::wstring_view(argv[index + 2]).size() || !value ||
                     value > (std::numeric_limits<std::uintptr_t>::max)()) return 2;
                 handles[index] = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(value));
+            }
+            if (std::wstring_view(argv[1]) == L"--fixture-small-stack") {
+                SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+                Handle thread(CreateThread(nullptr, 128 * 1024, small_stack_fixture, &handles,
+                                          STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr));
+                DWORD result{};
+                if (!thread.value || WaitForSingleObject(thread.value, INFINITE) != WAIT_OBJECT_0 ||
+                    !GetExitCodeThread(thread.value, &result)) return 3;
+                return static_cast<int>(result);
             }
             return run_fixture(handles[0], handles[1], handles[2], handles[3], handles[4],
                                std::wstring_view(argv[1]) == L"--fixture-hidden");

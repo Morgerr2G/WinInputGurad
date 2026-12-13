@@ -2,7 +2,7 @@
 #include "storage/exclusion_store.h"
 #include <commdlg.h>
 #include <algorithm>
-#include <array>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -184,7 +184,7 @@ void remove_name(HWND dialog, DialogState& state) {
 }
 
 void browse_name(HWND dialog, DialogState& state) {
-    std::array<wchar_t, 32768> path{};
+    std::wstring path(32768, L'\0');
     OPENFILENAMEW selection{sizeof(OPENFILENAMEW)};
     selection.hwndOwner = dialog;
     selection.lpstrFilter = L"可执行程序 (*.exe)\0*.exe\0所有文件 (*.*)\0*.*\0\0";

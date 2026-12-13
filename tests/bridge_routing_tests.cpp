@@ -1,6 +1,7 @@
 #include "bridge_fixture.h"
 #include "platform/win32/bridge_client.h"
 #include "platform/win32/hook_cleanup.h"
+#include "runtime/ime_worker.h"
 #include <TlHelp32.h>
 #include <array>
 #include <chrono>
@@ -48,7 +49,7 @@ public:
         }
         if (channel_) UnmapViewOfFile(channel_);
     }
-    bool start(bool x86) {
+    bool start(bool x86, bool small_stack = false) {
         const auto fixture = executable_path().parent_path() /
             (x86 ? L"YinputGuard.Fixture32.exe" : L"YinputGuard.Fixture.exe");
         SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
@@ -66,7 +67,8 @@ public:
             L"." + std::to_wstring(GetTickCount64());
         if (wcscpy_s(channel_->class_name, class_name.c_str()) != 0) return false;
         const std::array inherited{section_.value, ready_.value, blocked_.value, waiting_.value, release_.value};
-        std::wstring command = L"\"" + fixture.native() + L"\" --fixture-hidden";
+        std::wstring command = L"\"" + fixture.native() +
+            (small_stack ? L"\" --fixture-small-stack" : L"\" --fixture-hidden");
         for (const HANDLE handle : inherited) command += L" " + std::to_wstring(reinterpret_cast<std::uintptr_t>(handle));
         SIZE_T size{};
         InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
@@ -263,6 +265,43 @@ void test_read_only_protocol(const InputContext& context, DWORD pid) {
     response = probe.query(false, true);
     require(response.transport == Access::ok && response.state == bridge::pending,
             "the target hook ignores an unknown protocol version");
+}
+
+void test_small_stack(bool x86) {
+    HiddenFixture fixture;
+    require(fixture.start(x86, true), "creates a hidden window on a 128 KiB stack");
+    const auto context = fixture.context();
+    require(context.has_value(), "the small-stack thread owns the edit control");
+    if (!context) return;
+    BridgeClient client;
+    std::wstring error;
+    const bool connected = client.connect(*context, error);
+    require(connected, "connects the production bridge to the small-stack thread");
+    if (!connected) return;
+    test_read_only_protocol(*context, fixture.pid());
+    require(fixture.sample().has_value() && fixture.exit_normally(),
+            "the window still dispatches messages and closes normally after controller validation");
+}
+
+void test_worker_stop(bool x86) {
+    HiddenFixture fixture;
+    require(fixture.start(x86), "starts a private hidden target for the pause path");
+    const auto context = fixture.context();
+    require(context.has_value(), "the target owns an edit control");
+    if (!context) return;
+    yig::ImeWorker worker(nullptr, WM_APP + 74);
+    worker.submit(*context, {}); // Read only. The hidden window never gets focus.
+    const auto deadline = steady_clock::now() + seconds(4);
+    while (worker.take_results().empty() && steady_clock::now() < deadline) Sleep(5);
+    const auto ping = send_bounded(fixture.edit(), WM_NULL, 0, 0, steady_clock::now() + milliseconds(500));
+    require(ping.status == Access::ok && loaded_bridge(fixture.pid(), x86),
+            "the worker established a real connection before pause");
+    worker.stop(); // Application::freeze retains the worker for quiescence checks.
+    const auto unloaded_by = steady_clock::now() + seconds(1);
+    while (loaded_bridge(fixture.pid(), x86) && steady_clock::now() < unloaded_by) Sleep(10);
+    require(!loaded_bridge(fixture.pid(), x86) && IsWindow(fixture.window()),
+            "stopping a retained worker releases the idle target DLL without destroying the window");
+    require(own_helpers().empty(), "stopping a retained worker leaves no helper process");
 }
 
 enum class Missing { none, helper, library };
@@ -700,6 +739,17 @@ void test_exited_target_allows_reconnect(bool x86) {
 }
 
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 2 && executable_path().filename() == L"YinputGuard.exe") {
+        const std::wstring_view mode(argv[1]);
+        if (mode == L"--small-stack" || mode == L"--small-stack-x86") {
+            test_small_stack(mode.ends_with(L"-x86"));
+            return failures ? 1 : 0;
+        }
+        if (mode == L"--worker-stop" || mode == L"--worker-stop-x86") {
+            test_worker_stop(mode.ends_with(L"-x86"));
+            return failures ? 1 : 0;
+        }
+    }
     if (argc == 2 && (std::wstring_view(argv[1]) == L"--cleanup" ||
                       std::wstring_view(argv[1]) == L"--cleanup-x86" ||
                       std::wstring_view(argv[1]) == L"--cleanup-blocked" ||

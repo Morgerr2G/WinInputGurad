@@ -75,6 +75,23 @@ struct ApplicationChecks {
         calls.clear();
         app.tray(true);
         require(count(NIM_ADD) == 1 && identified(calls.front()), "initial icon uses the persistent application GUID");
+        // Neither notification source can resume the other. Keep this fixture
+        // manually paused so even the final wake never controls a real window.
+        app.policy_.choose(Mode::chinese);
+        app.handle(WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK, 0);
+        app.handle(WM_POWERBROADCAST, PBT_APMSUSPEND, 0);
+        app.handle(WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC, 0);
+        require(app.suspended_, "resuming power cannot reactivate a locked session");
+        app.handle(WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK, 0);
+        require(!app.suspended_ && app.paused_ && app.policy_.target() == Mode::chinese,
+                "the last resume preserves manual pause and the original IME target");
+        app.handle(WM_POWERBROADCAST, PBT_APMSUSPEND, 0);
+        app.handle(WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK, 0);
+        app.handle(WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK, 0);
+        app.handle(WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK, 0);
+        require(app.suspended_, "even a duplicate unlock cannot resume a sleeping controller");
+        app.handle(WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC, 0);
+        require(!app.suspended_ && app.paused_, "matching power resume clears only the remaining suspension");
         calls.clear();
         app.detail_ = L"changed state"; app.tray();
         require(count(NIM_MODIFY) == 1 && identified(calls.front()), "state changes modify the same GUID icon");

@@ -36,18 +36,18 @@ struct Mapping {
     ~Mapping() { if (value) UnmapViewOfFile(value); }
 };
 std::wstring directory() {
-    std::array<wchar_t, 32768> path{};
+    std::wstring path(32768, L'\0');
     const auto count = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
     if (!count || count >= path.size()) return {};
-    const std::wstring executable(path.data(), count);
-    return executable.substr(0, executable.find_last_of(L"\\/") + 1);
+    path.resize(count);
+    return path.substr(0, path.find_last_of(L"\\/") + 1);
 }
 bool valid_controller(HANDLE process, const Channel& channel, const std::wstring& folder) {
     if (GetProcessId(process) != channel.controller_pid || WaitForSingleObject(process, 0) != WAIT_TIMEOUT) return false;
     DWORD own_session{}, parent_session{};
     if (!ProcessIdToSessionId(GetCurrentProcessId(), &own_session) ||
         !ProcessIdToSessionId(channel.controller_pid, &parent_session) || own_session != parent_session) return false;
-    std::array<wchar_t, 32768> path{};
+    std::wstring path(32768, L'\0');
     DWORD length = static_cast<DWORD>(path.size());
     if (!QueryFullProcessImageNameW(process, 0, path.data(), &length)) return false;
     const auto expected = folder + L"YinputGuard.exe";
@@ -112,6 +112,7 @@ int run(const std::array<HANDLE, 4>& arguments) {
     return 0;
 }
 }
+_Use_decl_annotations_
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     int count{};

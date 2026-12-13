@@ -132,5 +132,9 @@ void ImeWorker::loop() {
         }
         PostMessageW(window_, message_, 0, 0);
     }
+    // Pausing retains this worker to observe callbacks that are still running.
+    // Detach idle hooks and helpers now, outside the queue mutex, even if stop
+    // won the race with a pending reset.
+    client_.disconnect();
 }
 }

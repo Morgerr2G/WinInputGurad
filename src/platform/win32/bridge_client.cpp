@@ -3,7 +3,6 @@
 #include "platform/win32/hook_owner.h"
 #include "platform/win32/app_container_access.h"
 #include <bcrypt.h>
-#include <array>
 #include <cstring>
 #include <algorithm>
 #include <utility>
@@ -148,11 +147,11 @@ bool BridgeClient::connect(const InputContext& context, std::wstring& error) {
         error = L"当前版本支持 x86 和 x64 应用；目标架构不受支持"; return false;
     }
     state->uses_host = process_machine == IMAGE_FILE_MACHINE_I386;
-    std::array<wchar_t, 32768> executable{};
+    std::wstring executable(32768, L'\0');
     const DWORD length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
     if (!length || length >= executable.size()) { error = L"无法确定程序目录"; return false; }
-    const std::wstring path(executable.data(), length);
-    const auto directory = path.substr(0, path.find_last_of(L"\\/") + 1);
+    executable.resize(length);
+    const auto directory = executable.substr(0, executable.find_last_of(L"\\/") + 1);
     std::vector<std::byte> container_sid;
     if (!app_container_sid(state->process, container_sid, error)) return false;
     const auto library = directory + (state->uses_host ? L"YinputGuard.ImeBridge32.dll" : L"YinputGuard.ImeBridge.dll");

@@ -3,7 +3,7 @@
 #include <imm.h>
 #include <msctf.h>
 #include <wrl/client.h>
-#include <array>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -62,23 +62,30 @@ bool valid_controller(const Channel& channel) {
     }
     if (!process || GetProcessId(process) != channel.controller_pid ||
         WaitForSingleObject(process, 0) != WAIT_TIMEOUT || !same_user_and_session(token)) return false;
-    std::array<wchar_t, 32768> own_path{}, own_native_path{}, controller_path{};
-    DWORD length = static_cast<DWORD>(controller_path.size());
-    const DWORD module_length = GetModuleFileNameW(module, own_path.data(), static_cast<DWORD>(own_path.size()));
-    if (!module_length || module_length >= own_path.size() ||
-        !QueryFullProcessImageNameW(process, PROCESS_NAME_NATIVE, controller_path.data(), &length)) return false;
+    // This callback borrows the target's stack (only 128 KiB on UE's splash
+    // thread). Reuse one uninitialized heap buffer for all three path queries.
+    constexpr DWORD capacity = 32768;
+    auto path = std::make_unique_for_overwrite<wchar_t[]>(capacity);
+    const DWORD module_length = GetModuleFileNameW(module, path.get(), capacity);
+    if (!module_length || module_length >= capacity) return false;
     // AppContainer may return an NT device path even for a Win32-path query.
     // Resolve the actual DLL file and compare both sides in the same native
     // namespace, including installations reached through a directory alias.
-    Handle file{CreateFileW(own_path.data(), FILE_READ_ATTRIBUTES,
+    Handle file{CreateFileW(path.get(), FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
     if (file.value == INVALID_HANDLE_VALUE) { file.value = nullptr; return false; }
-    const DWORD native_length = GetFinalPathNameByHandleW(file.value, own_native_path.data(),
-        static_cast<DWORD>(own_native_path.size()), VOLUME_NAME_NT | FILE_NAME_NORMALIZED);
-    if (!native_length || native_length >= own_native_path.size()) return false;
-    const std::wstring path(own_native_path.data(), native_length);
-    const auto expected = path.substr(0, path.find_last_of(L"\\/") + 1) + L"YinputGuard.exe";
-    return CompareStringOrdinal(expected.c_str(), -1, controller_path.data(), -1, TRUE) == CSTR_EQUAL;
+    const DWORD native_length = GetFinalPathNameByHandleW(file.value, path.get(), capacity,
+        VOLUME_NAME_NT | FILE_NAME_NORMALIZED);
+    if (!native_length || native_length >= capacity) return false;
+    const std::wstring_view native(path.get(), native_length);
+    const auto separator = native.find_last_of(L"\\/");
+    if (separator == native.npos) return false;
+    std::wstring expected(native.substr(0, separator + 1));
+    expected += L"YinputGuard.exe";
+    DWORD length = capacity;
+    if (!QueryFullProcessImageNameW(process, PROCESS_NAME_NATIVE, path.get(), &length) ||
+        !length || length >= capacity) return false;
+    return CompareStringOrdinal(expected.c_str(), -1, path.get(), static_cast<int>(length), TRUE) == CSTR_EQUAL;
 }
 bool current(Channel& channel) {
     const auto now = GetTickCount64();
